@@ -3,6 +3,11 @@
 **Reference runtime for IAES 1.4 on Arduino Opta / Modbus.** It reads Modbus
 registers from industrial equipment and publishes them as IAES events.
 
+> **Not IAES 2.x.** The events this runtime emits declare `"spec_version": "1.4"`, and the specification's current
+> validator rejects them (`$.spec_version: '1.4' does not match '^2\.[0-9]+$'`). This repository's own end-to-end
+> check has failed on exactly that since 2026-11-08 (`master`, `bea07de`). Until the runtime emits IAES 2.x, read it as
+> a reference for reading Modbus and publishing over MQTT, not as a conforming IAES 2.x producer.
+
 This repository *implements* the standard; it does not define it. The
 specification, its schemas and its DOI live in
 [wertek-ai/iaes](https://github.com/wertek-ai/iaes). Nothing here is normative.
