@@ -33,7 +33,8 @@ struct RuntimeStats {
     uint32_t polls_total;
     uint32_t events_emitted;
     uint32_t events_suppressed;
-    uint32_t readings_deferred;   // not evaluated: no room to queue what they might yield
+    uint32_t events_dropped;      // measurements discarded because the queue was full
+    uint32_t readings_deferred;   // not evaluated: the queue held nothing but alarm events
     uint32_t modbus_errors;
     uint32_t mqtt_errors;
     unsigned long uptime_ms;
@@ -44,17 +45,27 @@ typedef void (*IaesEventCallback)(const JsonDocument& event, const char* event_t
 typedef void (*IaesErrorCallback)(const char* device_name, const char* error);
 
 // ─── Pending Event (compact) ─────────────────────────────────
+// An event detected and not yet sent. It waits here, in RAM, in the order it
+// was detected.
 struct PendingEvent {
     uint8_t      device_index;
     uint8_t      register_index;
     DetectOutput detection;
-    bool         pending;
+    // When it was detected, in seconds since 1970 (IaesEvent::now()): the
+    // timestamp of the event, however much later it is sent. 0: there was no
+    // clock then, and the event takes the time it is built.
+    uint32_t     detected_at;
+    bool         told;      // already handed to onEvent: that happens once
+    bool         refused;   // the builder refused it, and onError already said so
+    // Fixed at detection, so that the event is the same event every time it
+    // is built.
+    char         event_id[37];
     // The event_id of the entry that opened the alarm, set on the two events
-    // of an alarm so that a consumer can close what it opened: the entry uses
-    // it as its event_id (and so correlates to itself, as any root event
-    // does); the recovery, as its correlation_id and its source_event_id.
-    // Empty on everything else, and on an alarm the table below had no room
-    // for.
+    // of an alarm so that a consumer can close what it opened: on the entry
+    // it is its own event_id (so it correlates to itself, as any root event
+    // does); the recovery carries it as its correlation_id and its
+    // source_event_id. Empty on everything else, and on a recovery whose
+    // entry the table below had no room for.
     char         alarm_id[37];
 };
 
@@ -73,7 +84,9 @@ struct OpenAlarm {
 // onError says so, once per time the table fills.
 #define IAES_MAX_OPEN_ALARMS  32
 
-// Max pending events — sized for typical use, not worst case
+// Events that can wait to be sent. In RAM: none of them survives a restart.
+// When it is full the oldest measurement gives way to what comes next; an
+// alarm event never does (see evaluateReading).
 #define IAES_MAX_PENDING  64
 
 // ─── Runtime ─────────────────────────────────────────────────
@@ -117,9 +130,32 @@ public:
      * is this, once per register, over the readings of the last Modbus cycle.
      * Public so that a value obtained some other way can be given to the same
      * logic. Returns the number of events queued.
+     *
+     * What it queues waits until it is sent. With the queue full, the oldest
+     * MEASUREMENT in it is discarded to make room (stats().events_dropped,
+     * and onError once per time it fills); an alarm event -- an entry or a
+     * recovery -- is never discarded. If the queue holds nothing but alarm
+     * events, a measurement is itself discarded, and a reading that would
+     * yield an alarm event is left unjudged (stats().readings_deferred) so
+     * that it is judged, and told, once there is room.
      */
     uint16_t evaluateReading(uint8_t device_index, uint8_t register_index, float value);
+
+    /**
+     * Builds what is waiting and sends it, oldest first. An event leaves the
+     * queue when the broker took it; one that was not sent stays, and is tried
+     * again on the next call with the same event_id and the time it was
+     * detected. onEvent hears each event once, the first time it is built.
+     * With no broker configured, onEvent is the delivery and the event leaves
+     * the queue there. Returns how many the broker took.
+     *
+     * This is a queue in RAM, not store-and-forward: begin() empties it, and
+     * nothing in it survives a restart or a power cut.
+     */
     uint16_t publishIaes();
+
+    /** Events detected and not yet sent. */
+    uint16_t pendingCount() const { return _pending_count; }
 
     /**
      * Reports, through onError, every register whose two thresholds are both
@@ -156,14 +192,18 @@ private:
     // Latest readings buffer
     float _readings[IAES_MAX_DEVICES][IAES_MAX_REGISTERS];
 
-    // Pending events (sized for typical use: 64, not worst-case 256)
+    // Events waiting to be sent, oldest first
     PendingEvent _pending[IAES_MAX_PENDING];
     uint16_t     _pending_count = 0;
+    bool         _dropping_reported = false;
+    bool         _deferring_reported = false;
+
+    void removePending(uint16_t index);
+    void dropped(const char* device_name);
 
     // Alarms entered and not yet recovered from
     OpenAlarm    _open_alarms[IAES_MAX_OPEN_ALARMS];
     bool         _open_alarms_full_reported = false;
-    bool         _pending_full_reported = false;
 
     OpenAlarm* findOpenAlarm(uint8_t device_index, uint8_t register_index);
     OpenAlarm* openAlarm(uint8_t device_index, uint8_t register_index);

@@ -11,11 +11,15 @@
  * lasts, one leaving; and a hysteresis so that a reading sitting on the
  * threshold does not open and close an alarm on every cycle.
  *
+ * And a second rule, about what happens to an event between being detected
+ * and being sent: it waits. Until 2026-12-22 every poll cycle began by
+ * forgetting whatever the last publish had not managed to send.
+ *
  * Runs on a host, with no network: the detector is driven directly, and the
- * runtime through evaluateReading() with no broker configured, so what it
- * builds is read from the onEvent callback. Each runtime here publishes once:
- * with no broker nothing is ever marked as sent, and a second publishIaes()
- * would hand the same events to the callback again.
+ * runtime through evaluateReading(). With no broker configured, what it builds
+ * is read from the onEvent callback. Where a test needs a broker -- one that
+ * is away, comes back, or takes one message and not the next -- it is the
+ * loopback in test/host/ArduinoMqttClient.h, which opens no socket.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -26,6 +30,7 @@
 
 #include <math.h>
 #include <string.h>
+#include <string>
 
 // The Arduino globals the runtime expects (see test_e2e.cpp).
 HostSerial            Serial;
@@ -318,6 +323,7 @@ static void aRuntime(OptaRuntime& runtime, uint8_t devices, uint8_t registers_ea
     seen_count = 0;
     error_count = 0;
     last_error[0] = '\0';
+    HostMqttLoopback::reset();
     IaesEvent::setEpoch(1766400000u);  // 2025-12-22T10:40:00Z; any absolute time will do
     runtime.setSource("opta.logic.test");
     runtime.onEvent(remember);
@@ -329,6 +335,9 @@ static void aRuntime(OptaRuntime& runtime, uint8_t devices, uint8_t registers_ea
         device = DeviceProfile();
         strcpy(device.name, "Simulated drive");
         device.setIdentity("VFD-LOGIC-001", "Simulated pump drive", "Planta Norte", "MCC-3");
+        // Nothing is read over Modbus here; TCP only so that begin(), where a
+        // test calls it, does not ask the host for an RS485 port.
+        device.protocol = ModbusProtocol::TCP;
         for (uint8_t r = 0; r < registers_each; r++) {
             device.addRegister(r, ModbusDataType::UINT16, "motor_temperature", "C",
                                1.0f, 0.0f, 80.0f, IaesSeverity::HIGH);
@@ -458,40 +467,6 @@ void test_thresholds_out_of_order_are_reported_not_refused(void) {
     TEST_ASSERT_TRUE(runtime.getDevice(0)->registers[2].alarm == AlarmState::HIGH);
 }
 
-void test_a_reading_with_nowhere_to_go_is_not_judged(void) {
-    static OptaRuntime runtime;
-    aRuntime(runtime, 2, 32);
-    // A wide deadband, so that the zeros detectChanges() reads below (there is
-    // no Modbus here) say nothing on registers that already have a reading.
-    for (uint8_t d = 0; d < 2; d++)
-        for (uint8_t r = 0; r < 32; r++) runtime.getDevice(d)->registers[r].deadband = 100.0f;
-
-    // 63 first readings: 63 pending events. The room left is one event, and a
-    // reading can yield two.
-    for (uint8_t i = 0; i < 63; i++) {
-        TEST_ASSERT_EQUAL(1, runtime.evaluateReading(i / 32, i % 32, 50.0f));
-    }
-    // The 64th register goes past its threshold now.
-    TEST_ASSERT_EQUAL(0, runtime.evaluateReading(1, 31, 90.0f));
-    TEST_ASSERT_EQUAL(0, runtime.evaluateReading(1, 31, 91.0f));
-    // Not judged: the alarm is NOT open, so the entry is still to come.
-    TEST_ASSERT_TRUE(runtime.getDevice(1)->registers[31].alarm == AlarmState::NONE);
-    TEST_ASSERT_EQUAL(2, runtime.stats().readings_deferred);
-    TEST_ASSERT_EQUAL(1, error_count);   // said once, not per reading
-    TEST_ASSERT_NOT_NULL(strstr(last_error, "PENDING_FULL"));
-
-    // A new cycle makes room (today by discarding what was pending; that is
-    // the next change). The reading is judged, and the alarm enters.
-    runtime.detectChanges();
-    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(1, 31, 90.0f));
-    TEST_ASSERT_TRUE(runtime.getDevice(1)->registers[31].alarm == AlarmState::HIGH);
-    seen_count = 0;
-    runtime.publishIaes();
-    TEST_ASSERT_TRUE(seen_count >= 1);
-    TEST_ASSERT_EQUAL_STRING("high", seen[seen_count - 1].severity);
-    TEST_ASSERT_EQUAL_STRING(seen[seen_count - 1].event_id, seen[seen_count - 1].correlation_id);
-}
-
 void test_more_open_alarms_than_the_table_holds(void) {
     static OptaRuntime runtime;
     aRuntime(runtime, 2, 32);
@@ -528,6 +503,278 @@ void test_more_open_alarms_than_the_table_holds(void) {
     TEST_ASSERT_EQUAL_STRING(first_entry.correlation_id, first_recovery.correlation_id);
 }
 
+// ─── The queue ───────────────────────────────────────────────
+
+// A runtime with a broker configured and connected. Take it away with
+// HostMqttLoopback::link_up = false.
+static void aRuntimeWithABroker(OptaRuntime& runtime, uint8_t devices, uint8_t registers_each) {
+    aRuntime(runtime, devices, registers_each);
+    HostMqttLoopback::enabled = true;
+    runtime.setMqtt("127.0.0.1", 1883);
+    TEST_ASSERT_TRUE(runtime.begin());
+    TEST_ASSERT_EQUAL(0, error_count);
+}
+
+// What the broker was sent, in the order it was sent.
+struct Sent {
+    char   event_type[32];
+    char   event_id[40];
+    char   correlation_id[40];
+    char   timestamp[40];
+    char   severity[12];
+    double value;
+};
+
+static size_t sentCount() { return HostMqttLoopback::payloads.size(); }
+
+static Sent sent(size_t i) {
+    Sent s;
+    memset(&s, 0, sizeof(s));
+    TEST_ASSERT_TRUE_MESSAGE(i < sentCount(), "the broker was not sent that many");
+    JsonDocument doc;
+    TEST_ASSERT_TRUE(deserializeJson(doc, HostMqttLoopback::payloads[i].c_str()) == DeserializationError::Ok);
+    strncpy(s.event_type, doc["event_type"] | "", sizeof(s.event_type) - 1);
+    strncpy(s.event_id, doc["event_id"] | "", sizeof(s.event_id) - 1);
+    strncpy(s.correlation_id, doc["correlation_id"] | "", sizeof(s.correlation_id) - 1);
+    strncpy(s.timestamp, doc["timestamp"] | "", sizeof(s.timestamp) - 1);
+    strncpy(s.severity, doc["data"]["severity"] | "", sizeof(s.severity) - 1);
+    s.value = doc["data"]["value"] | -1.0;
+    return s;
+}
+
+void test_what_was_not_sent_is_still_there_after_the_next_cycle(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 1);
+    // A wide deadband, so that the zero detectChanges() reads below (there is
+    // no Modbus here) says nothing. Alarm events do not go through it.
+    runtime.getDevice(0)->registers[0].deadband = 100.0f;
+    HostMqttLoopback::link_up = false;
+
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, 50.0f));   // the first reading
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, 90.0f));   // entry
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, 60.0f));   // recovery
+    TEST_ASSERT_EQUAL(0, runtime.publishIaes());
+    TEST_ASSERT_EQUAL(3, runtime.pendingCount());
+
+    // The next poll cycle. This is where they used to be thrown away.
+    TEST_ASSERT_EQUAL(0, runtime.detectChanges());
+    TEST_ASSERT_EQUAL(3, runtime.pendingCount());
+
+    HostMqttLoopback::link_up = true;
+    TEST_ASSERT_EQUAL(3, runtime.publishIaes());
+    TEST_ASSERT_EQUAL(0, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(3, sentCount());
+    // In the order they were detected.
+    TEST_ASSERT_EQUAL_STRING("asset.measurement", sent(0).event_type);
+    TEST_ASSERT_EQUAL_STRING("high", sent(1).severity);
+    TEST_ASSERT_EQUAL_STRING("info", sent(2).severity);
+    TEST_ASSERT_EQUAL_STRING(sent(1).event_id, sent(2).correlation_id);
+    TEST_ASSERT_EQUAL(3, runtime.stats().events_emitted);
+    TEST_ASSERT_EQUAL(0, runtime.stats().events_dropped);
+
+    // And nothing is sent twice.
+    TEST_ASSERT_EQUAL(0, runtime.publishIaes());
+    TEST_ASSERT_EQUAL(3, sentCount());
+}
+
+void test_the_callback_hears_each_event_once_and_the_broker_gets_that_same_event(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 1);
+    HostMqttLoopback::link_up = false;
+
+    runtime.evaluateReading(0, 0, 90.0f);   // entry
+    runtime.evaluateReading(0, 0, 91.0f);   // measurement
+    runtime.publishIaes();
+    runtime.publishIaes();
+    runtime.publishIaes();
+    TEST_ASSERT_EQUAL(2, seen_count);
+    // Counted when it could not be sent, not once per pass after that.
+    TEST_ASSERT_EQUAL(2, runtime.stats().mqtt_errors);
+
+    HostMqttLoopback::link_up = true;
+    TEST_ASSERT_EQUAL(2, runtime.publishIaes());
+    TEST_ASSERT_EQUAL(2, seen_count);
+    // Built again to be sent, and still the same event: its id was fixed when
+    // it was detected.
+    TEST_ASSERT_EQUAL(36, strlen(seen[0].event_id));
+    TEST_ASSERT_EQUAL_STRING(seen[0].event_id, sent(0).event_id);
+    TEST_ASSERT_EQUAL_STRING(seen[1].event_id, sent(1).event_id);
+    TEST_ASSERT_TRUE(strcmp(sent(0).event_id, sent(1).event_id) != 0);
+}
+
+void test_an_event_carries_the_time_it_was_detected_not_the_time_it_was_sent(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 1);     // the clock reads 2025-12-22T10:40:00Z
+    HostMqttLoopback::link_up = false;
+
+    runtime.evaluateReading(0, 0, 90.0f);
+    IaesEvent::setEpoch(1766400000u + 3600u);   // an hour goes by
+    runtime.evaluateReading(0, 0, 95.0f);
+    IaesEvent::setEpoch(1766400000u + 7200u);   // and another, before the broker is back
+
+    HostMqttLoopback::link_up = true;
+    TEST_ASSERT_EQUAL(2, runtime.publishIaes());
+    TEST_ASSERT_EQUAL_STRING("2025-12-22T10:40:00+00:00", sent(0).timestamp);
+    TEST_ASSERT_EQUAL_STRING("2025-12-22T11:40:00+00:00", sent(1).timestamp);
+}
+
+void test_when_the_queue_is_full_the_oldest_measurement_gives_way_and_is_counted(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 1);
+    HostMqttLoopback::link_up = false;
+
+    for (int v = 1; v <= IAES_MAX_PENDING; v++) {
+        TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, (float)v));
+    }
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(0, runtime.stats().events_dropped);
+    TEST_ASSERT_EQUAL(0, error_count);
+
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, 65.0f));
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, 66.0f));
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(2, runtime.stats().events_dropped);
+    TEST_ASSERT_EQUAL(1, error_count);      // said once, not per event
+    TEST_ASSERT_NOT_NULL(strstr(last_error, "QUEUE_FULL"));
+
+    HostMqttLoopback::link_up = true;
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.publishIaes());
+    // 1 and 2 are the ones that went; the rest arrive in order.
+    TEST_ASSERT_EQUAL_FLOAT(3.0f, (float)sent(0).value);
+    TEST_ASSERT_EQUAL_FLOAT(4.0f, (float)sent(1).value);
+    TEST_ASSERT_EQUAL_FLOAT(66.0f, (float)sent(IAES_MAX_PENDING - 1).value);
+
+    // Room again, and then full again: said again.
+    for (int v = 1; v <= IAES_MAX_PENDING + 1; v++) runtime.evaluateReading(0, 0, (float)v);
+    TEST_ASSERT_EQUAL(3, runtime.stats().events_dropped);
+    TEST_ASSERT_EQUAL(2, error_count);
+}
+
+void test_an_alarm_event_is_never_the_one_that_gives_way(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 2);
+    HostMqttLoopback::link_up = false;
+
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, 90.0f));           // entry
+    for (int v = 1; v <= IAES_MAX_PENDING - 1; v++) {
+        TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 1, (float)v));    // fills the queue
+    }
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.pendingCount());
+
+    // The recovery arrives with the queue full: a measurement makes room.
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, 60.0f));
+    TEST_ASSERT_TRUE(runtime.getDevice(0)->registers[0].alarm == AlarmState::NONE);
+    TEST_ASSERT_EQUAL(1, runtime.stats().events_dropped);
+
+    // A hundred more measurements, far more than the queue holds.
+    for (int i = 0; i < 100; i++) {
+        TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 1, (float)(i % 2 ? 20 : 30)));
+    }
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(101, runtime.stats().events_dropped);
+    TEST_ASSERT_EQUAL(0, runtime.stats().readings_deferred);
+
+    HostMqttLoopback::link_up = true;
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.publishIaes());
+    // Both events of the alarm are still there, and ahead of everything that
+    // was detected after them.
+    TEST_ASSERT_EQUAL_STRING("high", sent(0).severity);
+    TEST_ASSERT_EQUAL_STRING("info", sent(1).severity);
+    TEST_ASSERT_EQUAL_STRING(sent(0).event_id, sent(1).correlation_id);
+    TEST_ASSERT_EQUAL_STRING("asset.measurement", sent(2).event_type);
+}
+
+void test_a_queue_of_nothing_but_alarm_events_leaves_the_reading_unjudged(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 2, 32);
+    HostMqttLoopback::link_up = false;
+
+    // 64 registers go past their threshold: 64 entries, and the queue is full
+    // of events none of which may be discarded.
+    for (uint8_t i = 0; i < 64; i++) {
+        TEST_ASSERT_EQUAL(1, runtime.evaluateReading(i / 32, i % 32, 90.0f));
+    }
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.pendingCount());
+    const size_t errors_before = error_count;   // the table of open alarms said its piece
+
+    // One of them comes back. Its recovery has nowhere to go.
+    TEST_ASSERT_EQUAL(0, runtime.evaluateReading(0, 0, 60.0f));
+    TEST_ASSERT_EQUAL(0, runtime.evaluateReading(0, 0, 61.0f));
+    // Not judged: the alarm is still open, so the recovery is still to come.
+    TEST_ASSERT_TRUE(runtime.getDevice(0)->registers[0].alarm == AlarmState::HIGH);
+    TEST_ASSERT_EQUAL(2, runtime.stats().readings_deferred);
+    TEST_ASSERT_EQUAL(errors_before + 1, error_count);   // said once, not per reading
+    TEST_ASSERT_NOT_NULL(strstr(last_error, "QUEUE_FULL_OF_ALARMS"));
+
+    // A measurement, with nothing older to give way: it is the one that goes,
+    // and it is counted.
+    TEST_ASSERT_EQUAL(0, runtime.evaluateReading(0, 1, 95.0f));
+    TEST_ASSERT_EQUAL(1, runtime.stats().events_dropped);
+    TEST_ASSERT_EQUAL_FLOAT(95.0f, runtime.getDevice(0)->registers[1].last_value);
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.pendingCount());
+
+    // The broker comes back, the queue empties, and the reading is judged.
+    HostMqttLoopback::link_up = true;
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.publishIaes());
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, 60.0f));
+    TEST_ASSERT_TRUE(runtime.getDevice(0)->registers[0].alarm == AlarmState::NONE);
+    TEST_ASSERT_EQUAL(1, runtime.publishIaes());
+    TEST_ASSERT_EQUAL_STRING("info", sent(IAES_MAX_PENDING).severity);
+    TEST_ASSERT_EQUAL_STRING(sent(0).event_id, sent(IAES_MAX_PENDING).correlation_id);
+}
+
+void test_a_message_the_broker_did_not_take_is_tried_again(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 1);
+
+    runtime.evaluateReading(0, 0, 10.0f);
+    runtime.evaluateReading(0, 0, 20.0f);
+    runtime.evaluateReading(0, 0, 30.0f);
+    HostMqttLoopback::refuse_after = 1;     // connected, and it takes one
+    TEST_ASSERT_EQUAL(1, runtime.publishIaes());
+    TEST_ASSERT_EQUAL(2, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(2, runtime.stats().mqtt_errors);
+
+    HostMqttLoopback::refuse_after = -1;
+    TEST_ASSERT_EQUAL(2, runtime.publishIaes());
+    TEST_ASSERT_EQUAL(0, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(3, sentCount());
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, (float)sent(0).value);
+    TEST_ASSERT_EQUAL_FLOAT(20.0f, (float)sent(1).value);
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, (float)sent(2).value);
+    TEST_ASSERT_EQUAL(3, seen_count);
+}
+
+void test_with_no_broker_configured_the_callback_is_the_delivery(void) {
+    static OptaRuntime runtime;
+    aRuntime(runtime, 1, 1);
+    runtime.evaluateReading(0, 0, 50.0f);
+    runtime.evaluateReading(0, 0, 90.0f);
+    runtime.evaluateReading(0, 0, 60.0f);
+    TEST_ASSERT_EQUAL(3, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(0, runtime.publishIaes());   // the broker took none: there is none
+    TEST_ASSERT_EQUAL(3, seen_count);
+    // Nothing is left waiting for a broker that will never be there.
+    TEST_ASSERT_EQUAL(0, runtime.pendingCount());
+    runtime.publishIaes();
+    TEST_ASSERT_EQUAL(3, seen_count);
+    TEST_ASSERT_EQUAL(0, runtime.stats().mqtt_errors);
+}
+
+void test_begin_starts_with_an_empty_queue(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 1);
+    HostMqttLoopback::link_up = false;
+    runtime.evaluateReading(0, 0, 90.0f);
+    TEST_ASSERT_EQUAL(1, runtime.pendingCount());
+    // Nothing is kept across a start: this is a queue in RAM.
+    HostMqttLoopback::link_up = true;
+    TEST_ASSERT_TRUE(runtime.begin());
+    TEST_ASSERT_EQUAL(0, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(0, runtime.publishIaes());
+    TEST_ASSERT_EQUAL(0, sentCount());
+}
+
 void setUp(void) {}
 void tearDown(void) {}
 
@@ -552,7 +799,15 @@ int main(int, char**) {
     RUN_TEST(test_a_threshold_taken_away_is_told_as_what_it_is);
     RUN_TEST(test_an_event_names_the_threshold_it_was_judged_against);
     RUN_TEST(test_thresholds_out_of_order_are_reported_not_refused);
-    RUN_TEST(test_a_reading_with_nowhere_to_go_is_not_judged);
     RUN_TEST(test_more_open_alarms_than_the_table_holds);
+    RUN_TEST(test_what_was_not_sent_is_still_there_after_the_next_cycle);
+    RUN_TEST(test_the_callback_hears_each_event_once_and_the_broker_gets_that_same_event);
+    RUN_TEST(test_an_event_carries_the_time_it_was_detected_not_the_time_it_was_sent);
+    RUN_TEST(test_when_the_queue_is_full_the_oldest_measurement_gives_way_and_is_counted);
+    RUN_TEST(test_an_alarm_event_is_never_the_one_that_gives_way);
+    RUN_TEST(test_a_queue_of_nothing_but_alarm_events_leaves_the_reading_unjudged);
+    RUN_TEST(test_a_message_the_broker_did_not_take_is_tried_again);
+    RUN_TEST(test_with_no_broker_configured_the_callback_is_the_delivery);
+    RUN_TEST(test_begin_starts_with_an_empty_queue);
     return UNITY_END();
 }

@@ -32,11 +32,12 @@ bool IaesEvent::buildEnvelope(JsonDocument& doc,
                               const char* source,
                               const char* correlation_id,
                               const char* event_id,
-                              const char* source_event_id) {
+                              const char* source_event_id,
+                              uint32_t at_epoch) {
     char ts[30];
     // Before anything else: without absolute time there is no conforming
     // event to build, and half an envelope is worse than none.
-    if (!getTimestamp(ts, sizeof(ts))) return false;
+    if (!formatTimestamp(at_epoch ? at_epoch : now(), ts, sizeof(ts))) return false;
 
     doc["spec_version"] = IAES_SPEC_VERSION;
     doc["event_type"] = event_type;
@@ -75,8 +76,11 @@ IaesResult IaesEvent::buildMeasurement(JsonDocument& doc,
                                        double value,
                                        const char* unit,
                                        const char* source,
-                                       const char* correlation_id) {
-    if (!buildEnvelope(doc, "asset.measurement", asset, source, correlation_id)) {
+                                       const char* correlation_id,
+                                       const char* event_id,
+                                       uint32_t at_epoch) {
+    if (!buildEnvelope(doc, "asset.measurement", asset, source, correlation_id,
+                       event_id, nullptr, at_epoch)) {
         doc.clear();
         return IaesResult::CLOCK_NOT_SET;
     }
@@ -106,9 +110,10 @@ IaesResult IaesEvent::buildHealth(JsonDocument& doc,
                                   const char* source,
                                   const char* correlation_id,
                                   const char* event_id,
-                                  const char* source_event_id) {
+                                  const char* source_event_id,
+                                  uint32_t at_epoch) {
     if (!buildEnvelope(doc, "asset.health", asset, source, correlation_id,
-                       event_id, source_event_id)) {
+                       event_id, source_event_id, at_epoch)) {
         doc.clear();
         return IaesResult::CLOCK_NOT_SET;
     }
@@ -200,18 +205,26 @@ bool IaesEvent::clockIsSet() {
     return _epoch_base > 0;
 }
 
+uint32_t IaesEvent::now() {
+    if (_epoch_base == 0) return 0;
+    // millis() rollover safe: unsigned subtraction wraps correctly
+    const uint32_t elapsed_s = (millis() - _epoch_millis) / 1000;
+    return _epoch_base + elapsed_s;
+}
+
 bool IaesEvent::getTimestamp(char* buffer, size_t len) {
+    return formatTimestamp(now(), buffer, len);
+}
+
+bool IaesEvent::formatTimestamp(uint32_t now, char* buffer, size_t len) {
     if (len < 25) return false;
     // No absolute clock, no timestamp. This used to fall through to a string
     // like "T+123.456", which is not a date -- and because the envelope
     // schema's `format: date-time` is an annotation rather than an assertion,
     // nothing downstream complained.
-    if (_epoch_base == 0) { buffer[0] = '\0'; return false; }
+    if (now == 0) { buffer[0] = '\0'; return false; }
 
     {
-        // Real UTC time (millis() rollover safe: unsigned subtraction wraps correctly)
-        uint32_t elapsed_s = (millis() - _epoch_millis) / 1000;
-        uint32_t now = _epoch_base + elapsed_s;
 
         uint32_t remaining = now % 86400;
         uint8_t hours = remaining / 3600;

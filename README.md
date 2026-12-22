@@ -205,10 +205,28 @@ opens first then stays open until the value comes back past its own threshold
 by the hysteresis. The text of an alarm event names the threshold the reading
 was judged against, even if the configuration changed before it was published.
 
-A reading is only judged when the pending list has room for what it might
-yield. Otherwise it is left unjudged (`stats().readings_deferred`, and
-`onError` once), so that an alarm is never opened without its entry being
-queued.
+### What happens to an event that could not be sent
+
+It waits. Up to `IAES_MAX_PENDING` (64) events are held in RAM, in the order
+they were detected, and each one leaves the queue when the broker took it. One
+that was not sent is tried again on the next publish, as the same event: its
+`event_id` and its `timestamp` were fixed when it was detected, so the
+timestamp says when the reading was taken, not when the broker came back.
+`onEvent` hears each event once. With no broker configured, `onEvent` is the
+delivery and the event leaves the queue there.
+
+When the queue is full, the oldest **measurement** in it is discarded to make
+room: `stats().events_dropped` counts them and `onError` says so
+(`QUEUE_FULL`) once per time it fills. An alarm event -- an entry or a
+recovery -- is never discarded. If the queue holds nothing but alarm events, a
+new measurement is itself discarded and counted, and a reading that would open
+or close an alarm is left unjudged (`stats().readings_deferred`,
+`QUEUE_FULL_OF_ALARMS`), so that it is judged, and told, once there is room.
+
+This is **not** store-and-forward. The queue is in RAM: `begin()` empties it,
+and nothing in it survives a restart or a power cut. An outage longer than the
+queue can hold loses measurements, oldest first, and says how many. Delivery is
+MQTT QoS 0: "the broker took it" means the client wrote it to the connection.
 
 What is **not** kept: alarm state lives in RAM. After a restart no alarm is
 remembered; a reading still past its threshold enters again, with a new
@@ -466,7 +484,7 @@ while the password went out in the clear.
 |---|---|---|
 | `IAES_MAX_DEVICES` | 8 | Max devices per Opta |
 | `IAES_MAX_REGISTERS` | 32 | Max registers per device |
-| `IAES_MAX_PENDING` | 64 | Max pending events per publish cycle |
+| `IAES_MAX_PENDING` | 64 | Events that can wait in RAM to be sent |
 
 ## License
 

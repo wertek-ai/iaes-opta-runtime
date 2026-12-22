@@ -48,6 +48,13 @@ public:
      * starts its own flow, and it correlates to itself: correlation_id takes
      * the value of event_id. Anything derived from it carries that value
      * forward, which is what makes the flow traceable.
+     *
+     * event_id and at_epoch are for an event that is built later than the
+     * thing it describes happened -- held in a queue, say, until there is
+     * somewhere to send it. event_id: as in buildHealth, and with the same
+     * warning. at_epoch: when it happened, in seconds since 1970 as now()
+     * gives them; the timestamp says that, not when the event was built.
+     * 0: now.
      */
     static IaesResult buildMeasurement(JsonDocument& doc,
                                        const IaesAsset& asset,
@@ -55,7 +62,9 @@ public:
                                        double value,
                                        const char* unit,
                                        const char* source,
-                                       const char* correlation_id = nullptr);
+                                       const char* correlation_id = nullptr,
+                                       const char* event_id = nullptr,
+                                       uint32_t at_epoch = 0);
 
     /**
      * asset.health -- a judgment about condition.
@@ -71,6 +80,7 @@ public:
      * carries it, is then the caller's to guarantee: nothing here checks, and
      * two events with one event_id are one event to whoever deduplicates.
      * source_event_id: the event this one follows from; omitted when nullptr.
+     * at_epoch: when what the event describes happened (see buildMeasurement).
      */
     static IaesResult buildHealth(JsonDocument& doc,
                                   const IaesAsset& asset,
@@ -81,7 +91,8 @@ public:
                                   const char* source,
                                   const char* correlation_id = nullptr,
                                   const char* event_id = nullptr,
-                                  const char* source_event_id = nullptr);
+                                  const char* source_event_id = nullptr,
+                                  uint32_t at_epoch = 0);
 
     /** Pseudo-UUID v4: xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx. Needs 37 bytes. */
     static void generateUUID(char* buffer, size_t len);
@@ -95,6 +106,12 @@ public:
      * so it travelled, and nothing complained.
      */
     static bool getTimestamp(char* buffer, size_t len);
+
+    /** The absolute time now, in seconds since 1970. 0 when no clock is set. */
+    static uint32_t now();
+
+    /** ISO 8601 UTC for a given time. False when it is 0: that is not a time. */
+    static bool formatTimestamp(uint32_t epoch_seconds, char* buffer, size_t len);
 
     /** Supplies absolute time. Required before any event can be built. */
     static void setEpoch(uint32_t epoch_seconds);
@@ -127,7 +144,8 @@ private:
                               const char* source,
                               const char* correlation_id,
                               const char* event_id = nullptr,
-                              const char* source_event_id = nullptr);
+                              const char* source_event_id = nullptr,
+                              uint32_t at_epoch = 0);
 
     static uint32_t      _epoch_base;
     static unsigned long _epoch_millis;

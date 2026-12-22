@@ -166,6 +166,10 @@ bool OptaRuntime::begin(byte* mac) {
     }
     memset(_open_alarms, 0, sizeof(_open_alarms));
     _open_alarms_full_reported = false;
+    // Nor is anything that was waiting to be sent.
+    _pending_count = 0;
+    _dropping_reported = false;
+    _deferring_reported = false;
 
     _initialized = true;
     debugPrintf("Ready. %d devices, poll=%lums, publish=%lums",
@@ -234,7 +238,10 @@ void OptaRuntime::forcePublish() {
 // ─── Detect Changes ──────────────────────────────────────────
 
 uint16_t OptaRuntime::detectChanges() {
-    _pending_count = 0;
+    // What is waiting to be sent stays where it is. Until 2026-12-22 this
+    // began with `_pending_count = 0`: every poll cycle threw away whatever the
+    // last publish had not managed to send, so a broker that was down for a
+    // minute lost that minute, alarms included, and nothing counted it.
     uint16_t events = 0;
 
     for (uint8_t d = 0; d < _config.device_count; d++) {
@@ -254,39 +261,84 @@ uint16_t OptaRuntime::evaluateReading(uint8_t d, uint8_t r, float value) {
     DeviceProfile& device = _config.devices[d];
     if (r >= device.register_count) return 0;
 
-    // A reading is only judged when everything it might yield has somewhere
-    // to go. The detector changes state as it judges -- it opens the alarm --
-    // so an entry judged and then dropped would never be announced again: the
-    // whole alarm would pass in silence. Left unjudged, the same reading (or
-    // the next one) is judged on a later cycle, and still enters.
-    if (_pending_count + IAES_MAX_DETECT > IAES_MAX_PENDING) {
-        _stats.readings_deferred++;
-        if (!_pending_full_reported) {
-            _pending_full_reported = true;
-            if (_error_cb) _error_cb(device.name,
-                "PENDING_FULL: readings are not being evaluated until events are published");
-        }
-        return 0;
-    }
-    _pending_full_reported = false;
-
+    // Judged on a copy. The detector changes state as it judges -- it opens
+    // and closes the alarm -- and that state is only kept once what the
+    // reading yielded has a place in the queue. An entry judged and then left
+    // out would never be announced again: the whole alarm would pass in
+    // silence.
+    RegisterMapping judged = device.registers[r];
     DetectOutput outs[IAES_MAX_DETECT];
-    const uint8_t n = _detector.detect(value, device.registers[r], outs);
+    const uint8_t n = _detector.detect(value, judged, outs);
     if (n == 0) {
         _stats.events_suppressed++;
         return 0;
     }
 
-    uint16_t queued = 0;
+    // Room for all of it. A measurement gives way -- the oldest one first --
+    // and an alarm event never does.
+    const bool is_alarm = outs[0].result != DetectResult::MEASUREMENT_EVENT;
+    uint16_t free_slots = IAES_MAX_PENDING - _pending_count;
+    if (free_slots < n) {
+        uint16_t measurements = 0;
+        for (uint16_t i = 0; i < _pending_count; i++) {
+            if (_pending[i].detection.result == DetectResult::MEASUREMENT_EVENT) measurements++;
+        }
+        if (free_slots + measurements < n) {
+            // Nothing in the queue but alarm events.
+            if (!is_alarm) {
+                // The reading is a measurement and it is the one that goes.
+                // Its state is kept, so the next one is compared against it.
+                device.registers[r] = judged;
+                dropped(device.name);
+                return 0;
+            }
+            // An alarm event with nowhere to go: the reading is left unjudged.
+            // The same reading, or the next, is judged on a later cycle and
+            // still enters or leaves.
+            _stats.readings_deferred++;
+            if (!_deferring_reported) {
+                _deferring_reported = true;
+                if (_error_cb) _error_cb(device.name,
+                    "QUEUE_FULL_OF_ALARMS: readings are not being evaluated until events are sent");
+            }
+            return 0;
+        }
+        while (free_slots < n) {
+            for (uint16_t i = 0; i < _pending_count; i++) {
+                if (_pending[i].detection.result == DetectResult::MEASUREMENT_EVENT) {
+                    removePending(i);
+                    break;
+                }
+            }
+            dropped(device.name);
+            free_slots = IAES_MAX_PENDING - _pending_count;
+        }
+    }
+    _deferring_reported = false;
+    device.registers[r] = judged;
+
+    const uint32_t detected_at = IaesEvent::now();
     for (uint8_t i = 0; i < n; i++) {
-        // The id of the alarm is the event_id of its entry, generated here so
-        // that the recovery can name it later.
-        char alarm_id[37] = "";
+        PendingEvent& pe = _pending[_pending_count++];
+        pe.device_index = d;
+        pe.register_index = r;
+        pe.detection = outs[i];
+        pe.detected_at = detected_at;
+        pe.told = false;
+        pe.refused = false;
+        pe.alarm_id[0] = '\0';
+        // Its id is fixed here, not when it is built: it may be built more
+        // than once before it is sent, and it has to be the same event each
+        // time -- to onEvent, and to whoever deduplicates on the other side.
+        IaesEvent::generateUUID(pe.event_id, sizeof(pe.event_id));
+
+        // The id of the alarm is the event_id of its entry, kept so that the
+        // recovery can name it later.
         if (outs[i].result == DetectResult::HEALTH_EVENT) {
+            memcpy(pe.alarm_id, pe.event_id, sizeof(pe.alarm_id));
             OpenAlarm* slot = openAlarm(d, r);
             if (slot) {
-                IaesEvent::generateUUID(slot->alarm_id, sizeof(slot->alarm_id));
-                memcpy(alarm_id, slot->alarm_id, sizeof(alarm_id));
+                memcpy(slot->alarm_id, pe.event_id, sizeof(slot->alarm_id));
             } else if (!_open_alarms_full_reported) {
                 _open_alarms_full_reported = true;
                 if (_error_cb) _error_cb(device.name,
@@ -295,22 +347,31 @@ uint16_t OptaRuntime::evaluateReading(uint8_t d, uint8_t r, float value) {
         } else if (outs[i].result == DetectResult::RECOVERY_EVENT) {
             OpenAlarm* slot = findOpenAlarm(d, r);
             if (slot) {
-                memcpy(alarm_id, slot->alarm_id, sizeof(alarm_id));
+                memcpy(pe.alarm_id, slot->alarm_id, sizeof(pe.alarm_id));
                 slot->used = false;
                 _open_alarms_full_reported = false;
             }
         }
-
-        // Room was checked above, before the detector was asked.
-        PendingEvent& pe = _pending[_pending_count++];
-        pe.device_index = d;
-        pe.register_index = r;
-        pe.detection = outs[i];
-        pe.pending = true;
-        memcpy(pe.alarm_id, alarm_id, sizeof(pe.alarm_id));
-        queued++;
     }
-    return queued;
+    return n;
+}
+
+void OptaRuntime::removePending(uint16_t index) {
+    if (index >= _pending_count) return;
+    const uint16_t after = _pending_count - index - 1;
+    if (after > 0) {
+        memmove(&_pending[index], &_pending[index + 1], after * sizeof(PendingEvent));
+    }
+    _pending_count--;
+}
+
+void OptaRuntime::dropped(const char* device_name) {
+    _stats.events_dropped++;
+    if (!_dropping_reported) {
+        _dropping_reported = true;
+        if (_error_cb) _error_cb(device_name,
+            "QUEUE_FULL: measurements are being discarded, oldest first");
+    }
 }
 
 OpenAlarm* OptaRuntime::findOpenAlarm(uint8_t d, uint8_t r) {
@@ -340,19 +401,29 @@ OpenAlarm* OptaRuntime::openAlarm(uint8_t d, uint8_t r) {
 uint16_t OptaRuntime::publishIaes() {
     uint16_t published = 0;
 
+    // With no broker configured, onEvent is where events go: an event is
+    // delivered once it has been handed over. With one, it is delivered when
+    // the broker took it, and until then it stays in the queue.
+    const bool has_broker = strlen(_config.mqtt.broker) > 0;
+    const bool link = has_broker && _mqtt.connected();
+
     // Reuse one JsonDocument for all events (avoids repeated heap alloc/free)
     JsonDocument doc;
 
-    for (uint16_t i = 0; i < _pending_count; i++) {
+    uint16_t i = 0;
+    while (i < _pending_count) {
         PendingEvent& pe = _pending[i];
-        if (!pe.pending) continue;
+
+        // Already handed to onEvent, and nowhere to send it: nothing to do
+        // with it on this pass.
+        if (pe.told && !link) { i++; continue; }
 
         const DeviceProfile& device = _config.devices[pe.device_index];
         doc.clear();
 
         IaesResult built = IaesResult::CLOCK_NOT_SET;
         // Empty means "this event starts its own flow": the builder then
-        // generates its id and correlates it to itself.
+        // correlates it to itself.
         const char* alarm_id = pe.alarm_id[0] ? pe.alarm_id : nullptr;
         if (pe.detection.result == DetectResult::RECOVERY_EVENT) {
             // What this runtime knows is that the reading is back inside a
@@ -361,6 +432,7 @@ uint16_t OptaRuntime::publishIaes() {
             // grounds to assert; and health_index 1.0 -- the schema requires a
             // number, and this is the conventional one the detector already
             // uses for "no alarm". It is not a measurement of health.
+            //
             // The threshold named is the one the reading was judged against,
             // carried in the detection: the configured one may have changed
             // between the judging and this.
@@ -386,7 +458,8 @@ uint16_t OptaRuntime::publishIaes() {
                                            pe.detection.health_index,
                                            pe.detection.severity,
                                            nullptr, action, _config.source,
-                                           alarm_id, nullptr, alarm_id);
+                                           alarm_id, pe.event_id, alarm_id,
+                                           pe.detected_at);
         } else if (pe.detection.result == DetectResult::HEALTH_EVENT) {
             // What this runtime knows is that a configured threshold was
             // crossed. That is not a fault classification, so failure_mode
@@ -401,36 +474,54 @@ uint16_t OptaRuntime::publishIaes() {
                      pe.detection.threshold_high ? "above" : "below",
                      threshold, pe.detection.unit);
 
+            // The entry's event_id is the alarm's id, so it correlates to
+            // itself, as any event that opens a flow does.
             built = IaesEvent::buildHealth(doc, device.asset,
                                            pe.detection.health_index,
                                            pe.detection.severity,
                                            nullptr, action, _config.source,
-                                           alarm_id, alarm_id);
+                                           pe.event_id, pe.event_id, nullptr,
+                                           pe.detected_at);
         } else {
             built = IaesEvent::buildMeasurement(doc, device.asset,
                                                 pe.detection.measurement_type,
                                                 pe.detection.value,
                                                 pe.detection.unit,
-                                                _config.source);
+                                                _config.source,
+                                                nullptr, pe.event_id,
+                                                pe.detected_at);
         }
 
         if (built != IaesResult::OK) {
-            // Say why. A refusal that reaches nobody is the same silence as an
-            // invalid event, only quieter.
-            if (_error_cb) _error_cb(device.name, iaesResultToString(built));
-            debugPrintf("  !! %s: %s", device.name, iaesResultToString(built));
+            // Say why, once for this event. A refusal that reaches nobody is
+            // the same silence as an invalid event, only quieter. The event
+            // stays: with a clock it can be built on a later pass.
+            if (!pe.refused) {
+                pe.refused = true;
+                if (_error_cb) _error_cb(device.name, iaesResultToString(built));
+                debugPrintf("  !! %s: %s", device.name, iaesResultToString(built));
+            }
+            i++;
             continue;
         }
 
-        if (_event_cb) {
-            const char* event_type = doc["event_type"] | "unknown";
-            _event_cb(doc, event_type);
+        // Once per event, however many passes it takes to send it.
+        if (!pe.told) {
+            pe.told = true;
+            if (_event_cb) {
+                const char* event_type = doc["event_type"] | "unknown";
+                _event_cb(doc, event_type);
+            }
         }
 
-        if (_mqtt.publish(doc, _config.source)) {
+        if (!has_broker) {
+            removePending(i);
+            continue;
+        }
+
+        if (link && _mqtt.publish(doc, _config.source)) {
             published++;
             _stats.events_emitted++;
-            pe.pending = false;
 
             if (_debug) {
                 const char* et = doc["event_type"] | "?";
@@ -438,10 +529,18 @@ uint16_t OptaRuntime::publishIaes() {
                             et, pe.detection.measurement_type,
                             pe.detection.value, pe.detection.unit);
             }
-        } else {
-            _stats.mqtt_errors++;
+            // Sent: it leaves the queue, and what follows moves up into its
+            // place -- so the index stays where it is.
+            removePending(i);
+            continue;
         }
+
+        _stats.mqtt_errors++;
+        i++;
     }
+
+    // Room again: the next time measurements are discarded, say so again.
+    if (_pending_count < IAES_MAX_PENDING) _dropping_reported = false;
 
     return published;
 }
