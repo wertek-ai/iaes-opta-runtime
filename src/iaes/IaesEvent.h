@@ -67,6 +67,9 @@ public:
      * event_id: a UUID the caller generated beforehand (generateUUID), for
      * when it has to know the id before the event is built -- an event that
      * opens a flow others will refer to. nullptr: one is generated here.
+     * It is written as given. That it is a UUID, and that no other event
+     * carries it, is then the caller's to guarantee: nothing here checks, and
+     * two events with one event_id are one event to whoever deduplicates.
      * source_event_id: the event this one follows from; omitted when nullptr.
      */
     static IaesResult buildHealth(JsonDocument& doc,

@@ -176,6 +176,43 @@ void test_with_one_threshold_a_huge_hysteresis_just_holds_the_alarm(void) {
     TEST_ASSERT_EQUAL_STRING("entry measurement measurement recovery", story);
 }
 
+void test_equal_thresholds_are_one_alarm_not_one_per_reading(void) {
+    // Every reading is past one of the two. Closing "because it reached the
+    // opposite threshold" would then leave and re-enter on each cycle.
+    RegisterMapping reg = aRegister(80.0f, 80.0f, 0.0f, 1.0f);
+    TEST_ASSERT_FALSE(OptaDetector::thresholdsInOrder(reg));
+    const float values[] = {80, 80, 80};
+    char story[64];
+    tell(reg, values, 3, story, sizeof(story));
+    TEST_ASSERT_EQUAL_STRING("entry nothing nothing", story);
+    TEST_ASSERT_TRUE(reg.alarm == AlarmState::HIGH);
+}
+
+void test_crossed_thresholds_are_one_alarm_not_one_per_reading(void) {
+    RegisterMapping reg = aRegister(80.0f, 90.0f, 0.0f, 1.0f);
+    TEST_ASSERT_FALSE(OptaDetector::thresholdsInOrder(reg));
+    const float values[] = {85, 85, 85};
+    char story[64];
+    tell(reg, values, 3, story, sizeof(story));
+    TEST_ASSERT_EQUAL_STRING("entry nothing nothing", story);
+    TEST_ASSERT_TRUE(reg.alarm == AlarmState::HIGH);
+
+    // The mirror: the low alarm opens first, and the high threshold does not
+    // close it.
+    RegisterMapping low_first = aRegister(80.0f, 90.0f, 0.0f, 1.0f);
+    low_first.alarm = AlarmState::LOW;
+    const float more[] = {85, 85};
+    tell(low_first, more, 2, story, sizeof(story));
+    TEST_ASSERT_EQUAL_STRING("measurement nothing", story);
+    TEST_ASSERT_TRUE(low_first.alarm == AlarmState::LOW);
+
+    // In order, or with one missing, nothing changed.
+    RegisterMapping fine = aRegister(80.0f, 10.0f, 0.0f);
+    TEST_ASSERT_TRUE(OptaDetector::thresholdsInOrder(fine));
+    RegisterMapping one = aRegister(80.0f, NAN, 0.0f);
+    TEST_ASSERT_FALSE(OptaDetector::thresholdsInOrder(one));
+}
+
 void test_a_threshold_taken_away_closes_its_alarm_and_says_so(void) {
     RegisterMapping reg = aRegister(80.0f, NAN, 5.0f);
     OptaDetector detector;
@@ -205,6 +242,7 @@ void test_what_each_event_carries(void) {
     TEST_ASSERT_TRUE(out[0].severity == IaesSeverity::HIGH);
     // Unchanged: 0.5 at the threshold, falling to 0.0 at half again beyond it.
     TEST_ASSERT_EQUAL_FLOAT(0.25f, out[0].health_index);
+    TEST_ASSERT_EQUAL_FLOAT(80.0f, out[0].threshold);
 
     TEST_ASSERT_EQUAL(1, detector.detect(60.0f, reg, out));
     TEST_ASSERT_TRUE(out[0].result == DetectResult::RECOVERY_EVENT);
@@ -212,6 +250,12 @@ void test_what_each_event_carries(void) {
     TEST_ASSERT_TRUE(out[0].severity == IaesSeverity::INFO);
     TEST_ASSERT_EQUAL_FLOAT(1.0f, out[0].health_index);
     TEST_ASSERT_EQUAL_FLOAT(60.0f, out[0].value);
+    TEST_ASSERT_EQUAL_FLOAT(80.0f, out[0].threshold);
+
+    // A measurement was judged against no threshold.
+    TEST_ASSERT_EQUAL(1, detector.detect(40.0f, reg, out));
+    TEST_ASSERT_TRUE(out[0].result == DetectResult::MEASUREMENT_EVENT);
+    TEST_ASSERT_TRUE(isnan(out[0].threshold));
 }
 
 void test_a_reset_forgets_the_alarm(void) {
@@ -374,6 +418,46 @@ void test_a_threshold_taken_away_is_told_as_what_it_is(void) {
     TEST_ASSERT_EQUAL_STRING(seen[0].event_id, closing.source_event_id);
 }
 
+void test_an_event_names_the_threshold_it_was_judged_against(void) {
+    static OptaRuntime runtime;
+    aRuntime(runtime, 1, 1);
+    RegisterMapping& reg = runtime.getDevice(0)->registers[0];
+
+    // Entered against 80. Before anything is published the threshold moves.
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, 90.0f));
+    reg.threshold_high = 85.0f;
+    // Left against 85 (60 is under 85 - 5). And it moves again.
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, 60.0f));
+    reg.threshold_high = 20.0f;
+    runtime.publishIaes();
+
+    TEST_ASSERT_EQUAL(2, seen_count);
+    TEST_ASSERT_EQUAL_STRING(
+        "motor_temperature read 90.00 C, above the configured threshold of 80.00 C",
+        seen[0].action);
+    TEST_ASSERT_EQUAL_STRING(
+        "motor_temperature read 60.00 C, back inside the configured threshold of 85.00 C",
+        seen[1].action);
+}
+
+void test_thresholds_out_of_order_are_reported_not_refused(void) {
+    static OptaRuntime runtime;
+    aRuntime(runtime, 1, 3);
+    TEST_ASSERT_EQUAL(0, runtime.checkThresholds());   // 80 and no low one
+    TEST_ASSERT_EQUAL(0, error_count);
+
+    runtime.getDevice(0)->registers[0].threshold_low = 10.0f;   // in order
+    runtime.getDevice(0)->registers[1].threshold_low = 80.0f;   // equal
+    runtime.getDevice(0)->registers[2].threshold_low = 90.0f;   // crossed over
+    TEST_ASSERT_EQUAL(2, runtime.checkThresholds());
+    TEST_ASSERT_EQUAL(2, error_count);
+    TEST_ASSERT_NOT_NULL(strstr(last_error, "THRESHOLDS_NOT_IN_ORDER"));
+
+    // Reported, and still judged.
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 2, 85.0f));
+    TEST_ASSERT_TRUE(runtime.getDevice(0)->registers[2].alarm == AlarmState::HIGH);
+}
+
 void test_a_reading_with_nowhere_to_go_is_not_judged(void) {
     static OptaRuntime runtime;
     aRuntime(runtime, 2, 32);
@@ -458,12 +542,16 @@ int main(int, char**) {
     RUN_TEST(test_a_reading_that_wavers_at_the_threshold_is_one_alarm);
     RUN_TEST(test_a_hysteresis_wider_than_the_gap_does_not_hide_the_opposite_alarm);
     RUN_TEST(test_with_one_threshold_a_huge_hysteresis_just_holds_the_alarm);
+    RUN_TEST(test_equal_thresholds_are_one_alarm_not_one_per_reading);
+    RUN_TEST(test_crossed_thresholds_are_one_alarm_not_one_per_reading);
     RUN_TEST(test_a_threshold_taken_away_closes_its_alarm_and_says_so);
     RUN_TEST(test_what_each_event_carries);
     RUN_TEST(test_a_reset_forgets_the_alarm);
     RUN_TEST(test_the_recovery_closes_what_the_entry_opened);
     RUN_TEST(test_a_second_alarm_on_the_same_register_gets_its_own_correlation);
     RUN_TEST(test_a_threshold_taken_away_is_told_as_what_it_is);
+    RUN_TEST(test_an_event_names_the_threshold_it_was_judged_against);
+    RUN_TEST(test_thresholds_out_of_order_are_reported_not_refused);
     RUN_TEST(test_a_reading_with_nowhere_to_go_is_not_judged);
     RUN_TEST(test_more_open_alarms_than_the_table_holds);
     return UNITY_END();

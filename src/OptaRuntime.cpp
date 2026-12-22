@@ -63,6 +63,27 @@ DeviceProfile* OptaRuntime::getDevice(uint8_t index) {
     return &_config.devices[index];
 }
 
+uint8_t OptaRuntime::checkThresholds() {
+    uint8_t found = 0;
+    for (uint8_t d = 0; d < _config.device_count; d++) {
+        const DeviceProfile& device = _config.devices[d];
+        for (uint8_t r = 0; r < device.register_count; r++) {
+            const RegisterMapping& reg = device.registers[r];
+            if (isnan(reg.threshold_low) || isnan(reg.threshold_high)) continue;
+            if (OptaDetector::thresholdsInOrder(reg)) continue;
+            found++;
+            if (_error_cb) {
+                char msg[120];
+                snprintf(msg, sizeof(msg),
+                         "THRESHOLDS_NOT_IN_ORDER: %s has threshold_low >= threshold_high",
+                         reg.measurement_type);
+                _error_cb(device.name, msg);
+            }
+        }
+    }
+    return found;
+}
+
 // ─── Lifecycle ───────────────────────────────────────────────
 
 bool OptaRuntime::begin(byte* mac) {
@@ -133,6 +154,10 @@ bool OptaRuntime::begin(byte* mac) {
             debugPrint("MQTT connect failed (will retry)");
         }
     }
+
+    // Said, not refused: the runtime still runs, and what it does with such a
+    // register is in OptaDetector::thresholdsInOrder().
+    checkThresholds();
 
     // Reset detector states. No alarm is remembered across a start: a reading
     // still past its threshold enters again, with a new correlation_id.
@@ -336,9 +361,10 @@ uint16_t OptaRuntime::publishIaes() {
             // grounds to assert; and health_index 1.0 -- the schema requires a
             // number, and this is the conventional one the detector already
             // uses for "no alarm". It is not a measurement of health.
-            const RegisterMapping& reg = device.registers[pe.register_index];
-            const float threshold = pe.detection.threshold_high
-                                      ? reg.threshold_high : reg.threshold_low;
+            // The threshold named is the one the reading was judged against,
+            // carried in the detection: the configured one may have changed
+            // between the judging and this.
+            const float threshold = pe.detection.threshold;
             char action[160];
             if (pe.detection.threshold_removed) {
                 // The alarm is closed so that nobody is left holding an open
@@ -366,9 +392,7 @@ uint16_t OptaRuntime::publishIaes() {
             // crossed. That is not a fault classification, so failure_mode
             // stays empty rather than carrying a synthesized one; the
             // description names the threshold so an operator can check it.
-            const RegisterMapping& reg = device.registers[pe.register_index];
-            const float threshold = pe.detection.threshold_high
-                                      ? reg.threshold_high : reg.threshold_low;
+            const float threshold = pe.detection.threshold;
             char action[160];
             snprintf(action, sizeof(action),
                      "%s read %.2f %s, %s the configured threshold of %.2f %s",

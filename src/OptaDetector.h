@@ -36,6 +36,12 @@ struct DetectOutput {
     bool            threshold_removed;  // RECOVERY_EVENT only: the alarm closed because its
                                         // threshold is no longer configured, not because
                                         // the reading came back inside it
+    float           threshold;          // HEALTH_EVENT and RECOVERY_EVENT: the threshold
+                                        // this reading was judged against, as it was
+                                        // then. NAN when it had been removed, and on a
+                                        // measurement. Whoever describes the event reads
+                                        // it from here: the configured one may have
+                                        // changed since.
     float           health_index;       // See healthIndex() -- this runtime's
                                         // own crude reading, not a health model
 };
@@ -56,7 +62,8 @@ public:
      *    closes when the value reaches the OPPOSITE threshold, whatever the
      *    hysteresis: a reading at or below the low threshold is no longer
      *    above the high one, and a hysteresis wider than the gap between the
-     *    two must not hide that. And it closes, saying so (threshold_removed),
+     *    two must not hide that -- provided the two are in order (low < high);
+     *    see thresholdsInOrder(). And it closes, saying so (threshold_removed),
      *    when its threshold is no longer configured.
      * 3. Not in an alarm, and value >= threshold_high or <= threshold_low →
      *    HEALTH_EVENT, once, and the alarm opens. (2 and 3 can both happen on
@@ -77,6 +84,16 @@ public:
     /** The hysteresis in effect: the configured one, or the deadband when
      *  none was configured. Never negative. */
     static float hysteresisOf(const RegisterMapping& reg);
+
+    /**
+     * Whether both thresholds are configured and low < high. When they are
+     * configured and it is false (equal, or crossed over) every reading is
+     * past one of them: the alarm that opens first stays open until the value
+     * comes back past ITS threshold by the hysteresis, and the opposite
+     * threshold does not close it. That configuration is a mistake, and
+     * OptaRuntime::begin() reports it through onError.
+     */
+    static bool thresholdsInOrder(const RegisterMapping& reg);
 
     /**
      * What this runtime can honestly say about condition.

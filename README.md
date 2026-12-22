@@ -183,7 +183,8 @@ An alarm is a state, not a reading:
 1. A failed read (NAN) yields nothing, and an open alarm stays open.
 2. In an alarm, and the value is back inside the threshold by more than the
    hysteresis -> `RECOVERY_EVENT`, once. The alarm also closes when the value
-   reaches the opposite threshold, whatever the hysteresis, and when its
+   reaches the opposite threshold, whatever the hysteresis (when the two are
+   in order, `threshold_low < threshold_high`), and when its
    threshold is no longer configured (`threshold_removed`: the event then says
    that, and does not claim the reading came back).
 3. Not in an alarm, and value >= `threshold_high` or <= `threshold_low` ->
@@ -196,6 +197,13 @@ publishes the recovery as an `asset.health` event with severity `info`, the
 entry's `event_id` as both its `correlation_id` and its `source_event_id`, and
 `health_index` 1.0 -- a conventional value, because the schema requires a
 number: this runtime does not measure health.
+
+Thresholds configured with `threshold_low >= threshold_high` are a mistake:
+every reading is past one of them. `begin()` reports each such register through
+`onError` (`THRESHOLDS_NOT_IN_ORDER`) and runs all the same; the alarm that
+opens first then stays open until the value comes back past its own threshold
+by the hysteresis. The text of an alarm event names the threshold the reading
+was judged against, even if the configuration changed before it was published.
 
 A reading is only judged when the pending list has room for what it might
 yield. Otherwise it is left unjudged (`stats().readings_deferred`, and

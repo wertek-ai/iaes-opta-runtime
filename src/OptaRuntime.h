@@ -121,6 +121,15 @@ public:
     uint16_t evaluateReading(uint8_t device_index, uint8_t register_index, float value);
     uint16_t publishIaes();
 
+    /**
+     * Reports, through onError, every register whose two thresholds are both
+     * configured with threshold_low >= threshold_high, and returns how many.
+     * It reports and nothing else: such a register is still read and judged
+     * (see OptaDetector::thresholdsInOrder for how). begin() calls this; call
+     * it again after changing thresholds on a running runtime.
+     */
+    uint8_t checkThresholds();
+
     // ── Statistics & Access ──────────────────────────────────
 
     const RuntimeStats& stats() const { return _stats; }

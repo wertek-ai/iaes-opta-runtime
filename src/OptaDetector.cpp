@@ -20,6 +20,7 @@ DetectOutput describe(float value, const RegisterMapping& reg) {
     out.unit[IAES_MAX_UNIT_LEN - 1] = '\0';
     out.threshold_high = false;
     out.threshold_removed = false;
+    out.threshold = NAN;
     out.severity = reg.severity;
     out.delta = isnan(reg.last_value) ? 0.0f : (value - reg.last_value);
     out.health_index = 1.0f;
@@ -31,6 +32,11 @@ DetectOutput describe(float value, const RegisterMapping& reg) {
 float OptaDetector::hysteresisOf(const RegisterMapping& reg) {
     const float h = isnan(reg.hysteresis) ? reg.deadband : reg.hysteresis;
     return (isnan(h) || h < 0.0f) ? 0.0f : h;
+}
+
+bool OptaDetector::thresholdsInOrder(const RegisterMapping& reg) {
+    // False with either one missing: a NAN compares false.
+    return reg.threshold_low < reg.threshold_high;
 }
 
 uint8_t OptaDetector::detect(float value, RegisterMapping& reg, DetectOutput out[IAES_MAX_DETECT]) {
@@ -46,25 +52,32 @@ uint8_t OptaDetector::detect(float value, RegisterMapping& reg, DetectOutput out
     //    threshold (with a hysteresis wider than the gap between the two, the
     //    first way would never happen); or the threshold is no longer
     //    configured, which closes the alarm without claiming a recovery.
+    //
+    //    The opposite threshold only counts when the two are in order. With
+    //    low >= high every reading is past one of them, and "reached the
+    //    opposite one" would close and reopen the alarm on each cycle.
     const bool high_gone = isnan(reg.threshold_high);
     const bool low_gone  = isnan(reg.threshold_low);
+    const bool ordered   = thresholdsInOrder(reg);
     if (reg.alarm == AlarmState::HIGH &&
         (high_gone || value < reg.threshold_high - hysteresis ||
-         (!low_gone && value <= reg.threshold_low))) {
+         (ordered && value <= reg.threshold_low))) {
         out[n] = describe(value, reg);
         out[n].result = DetectResult::RECOVERY_EVENT;
         out[n].threshold_high = true;
         out[n].threshold_removed = high_gone;
+        out[n].threshold = reg.threshold_high;
         out[n].severity = IaesSeverity::INFO;
         n++;
         reg.alarm = AlarmState::NONE;
     } else if (reg.alarm == AlarmState::LOW &&
                (low_gone || value > reg.threshold_low + hysteresis ||
-                (!high_gone && value >= reg.threshold_high))) {
+                (ordered && value >= reg.threshold_high))) {
         out[n] = describe(value, reg);
         out[n].result = DetectResult::RECOVERY_EVENT;
         out[n].threshold_high = false;
         out[n].threshold_removed = low_gone;
+        out[n].threshold = reg.threshold_low;
         out[n].severity = IaesSeverity::INFO;
         n++;
         reg.alarm = AlarmState::NONE;
@@ -79,6 +92,7 @@ uint8_t OptaDetector::detect(float value, RegisterMapping& reg, DetectOutput out
             out[n] = describe(value, reg);
             out[n].result = DetectResult::HEALTH_EVENT;
             out[n].threshold_high = high;
+            out[n].threshold = high ? reg.threshold_high : reg.threshold_low;
             out[n].health_index = healthIndex(value, reg, high);
             n++;
             reg.alarm = high ? AlarmState::HIGH : AlarmState::LOW;
