@@ -173,16 +173,36 @@ Deadband and threshold change detection. Prevents event spam by only emitting ev
 
 ```cpp
 OptaDetector detector;
-DetectOutput result = detector.detect(value, reg);
-// result.result: NO_CHANGE, MEASUREMENT_EVENT, or HEALTH_EVENT
+DetectOutput out[IAES_MAX_DETECT];
+uint8_t n = detector.detect(value, reg, out);   // 0, 1 or 2 events, in order
+// out[i].result: MEASUREMENT_EVENT, HEALTH_EVENT (entered an alarm)
+//                or RECOVERY_EVENT (left it)
 ```
 
-Detection logic:
-1. If `threshold_high` is set and value >= threshold -> `HEALTH_EVENT`
-2. If `threshold_low` is set and value <= threshold -> `HEALTH_EVENT`
-3. If first reading (last_value == NAN) -> `MEASUREMENT_EVENT`
-4. If |value - last_value| >= deadband -> `MEASUREMENT_EVENT`
-5. Otherwise -> `NO_CHANGE`
+An alarm is a state, not a reading:
+1. A failed read (NAN) yields nothing, and an open alarm stays open.
+2. In an alarm, and the value is back inside the threshold by more than the
+   hysteresis -> `RECOVERY_EVENT`, once.
+3. Not in an alarm, and value >= `threshold_high` or <= `threshold_low` ->
+   `HEALTH_EVENT`, once. A jump across both thresholds yields 2 and 3 together.
+4. Otherwise it is a measurement like any other: the first reading, and after
+   that any change of `deadband` or more -> `MEASUREMENT_EVENT`.
+
+The runtime publishes a recovery as an `asset.health` event with severity
+`info`, the `correlation_id` of the entry it closes, and `health_index` 1.0 --
+a conventional value, because the schema requires a number: this runtime does
+not measure health. It does not set `source_event_id`.
+
+What is **not** kept: alarm state lives in RAM. After a restart no alarm is
+remembered; a reading still past its threshold enters again, with a new
+`correlation_id`, and the earlier entry is never closed by this runtime. At most
+`IAES_MAX_OPEN_ALARMS` (32) alarms can be open and still have their recovery
+correlated; past that the entry is emitted all the same, its recovery correlates
+to itself, and `onError` says so.
+
+Until 2026-12-22 there was no such state: every reading past a threshold was a
+new `asset.health` event, one per poll cycle for as long as it lasted, and
+nothing ever said the condition was over.
 
 ### IaesEvent
 
@@ -283,6 +303,7 @@ Additional fields available on `RegisterMapping` directly:
 |---|---|---|---|
 | `offset` | `float` | 0.0 | Added after scaling: `(raw * scale) + offset` |
 | `threshold_low` | `float` | NAN | Below this value -> health event |
+| `hysteresis` | `float` | NAN | How far back inside a threshold the value must come before the alarm clears. NAN: use `deadband` |
 | `function` | `ModbusFunction` | inherited | FC03 (holding) or FC04 (input) |
 | `threshold_action` | `ThresholdAction` | `HEALTH_EVENT` | Action on threshold: `HEALTH_EVENT` or `MEASUREMENT_EVENT` |
 

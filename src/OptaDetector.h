@@ -16,8 +16,13 @@
 enum class DetectResult : uint8_t {
     NO_CHANGE = 0,        // Value within deadband — no event
     MEASUREMENT_EVENT,    // Value changed beyond deadband
-    HEALTH_EVENT,         // Threshold crossed — emit health event
+    HEALTH_EVENT,         // Entered an alarm: a threshold was crossed
+    RECOVERY_EVENT,       // Left an alarm: back inside the threshold, past the hysteresis
 };
+
+// One reading can leave one alarm and enter the other (a jump from above the
+// high threshold to below the low one), so a reading yields up to two events.
+#define IAES_MAX_DETECT  2
 
 struct DetectOutput {
     DetectResult    result;
@@ -27,7 +32,7 @@ struct DetectOutput {
     char            measurement_type[IAES_MAX_NAME_LEN];
     char            unit[IAES_MAX_UNIT_LEN];
     IaesSeverity    severity;
-    bool            threshold_high;     // Which threshold was crossed
+    bool            threshold_high;     // Which threshold was crossed, or recovered from
     float           health_index;       // See healthIndex() -- this runtime's
                                         // own crude reading, not a health model
 };
@@ -36,18 +41,34 @@ struct DetectOutput {
 class OptaDetector {
 public:
     /**
-     * Evaluate a new reading against the register's deadband and thresholds.
+     * Evaluate a new reading against the register's thresholds and deadband.
+     * Writes the events it yields to `out`, in the order they happened, and
+     * returns how many: 0 (nothing to say), 1, or 2.
      *
-     * Logic:
-     * 1. If threshold_high is set and value >= threshold_high → HEALTH_EVENT
-     * 2. If threshold_low is set and value <= threshold_low → HEALTH_EVENT
-     * 3. If first reading (last_value == NAN) → MEASUREMENT_EVENT (always emit first)
-     * 4. If |value - last_value| >= deadband → MEASUREMENT_EVENT
-     * 5. Otherwise → NO_CHANGE
+     * An alarm is a state, not a reading:
+     * 1. NAN (a failed read) → nothing, and an open alarm stays open: a read
+     *    that failed is not a recovery.
+     * 2. In an alarm, and the value is back inside the threshold by more than
+     *    the hysteresis → RECOVERY_EVENT, once, and the alarm closes.
+     * 3. Not in an alarm, and value >= threshold_high or <= threshold_low →
+     *    HEALTH_EVENT, once, and the alarm opens. (2 and 3 can both happen on
+     *    one reading: recovery from one threshold, entry into the other.)
+     * 4. Otherwise the reading is a measurement like any other, alarm or not:
+     *    the first one is always emitted, and after that one is emitted when
+     *    it moves by the deadband or more. While an alarm lasts, how the value
+     *    evolves is told by measurements, not by repeating the alarm.
      *
-     * Updates reg.last_value when an event is detected.
+     * Until 2026-12-22 step 3 had no state: every reading past a threshold was
+     * a new HEALTH_EVENT, one per poll cycle for as long as it lasted, and
+     * nothing ever said the condition was over.
+     *
+     * Updates reg.last_value and reg.alarm.
      */
-    DetectOutput detect(float value, RegisterMapping& reg);
+    uint8_t detect(float value, RegisterMapping& reg, DetectOutput out[IAES_MAX_DETECT]);
+
+    /** The hysteresis in effect: the configured one, or the deadband when
+     *  none was configured. Never negative. */
+    static float hysteresisOf(const RegisterMapping& reg);
 
     /**
      * What this runtime can honestly say about condition.
