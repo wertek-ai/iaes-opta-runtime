@@ -30,7 +30,9 @@ bool IaesEvent::buildEnvelope(JsonDocument& doc,
                               const char* event_type,
                               const IaesAsset& asset_id,
                               const char* source,
-                              const char* correlation_id) {
+                              const char* correlation_id,
+                              const char* event_id,
+                              const char* source_event_id) {
     char ts[30];
     // Before anything else: without absolute time there is no conforming
     // event to build, and half an envelope is worse than none.
@@ -40,13 +42,19 @@ bool IaesEvent::buildEnvelope(JsonDocument& doc,
     doc["event_type"] = event_type;
 
     char uuid[37];
-    generateUUID(uuid, sizeof(uuid));
+    if (event_id && *event_id) {
+        strncpy(uuid, event_id, sizeof(uuid) - 1);
+        uuid[sizeof(uuid) - 1] = 0;
+    } else {
+        generateUUID(uuid, sizeof(uuid));
+    }
     doc["event_id"] = uuid;
 
     // A root event correlates to itself. The alternative -- a second random
     // UUID -- would satisfy the schema while meaning nothing, and would make
     // two events of the same flow look unrelated.
     doc["correlation_id"] = (correlation_id && *correlation_id) ? correlation_id : uuid;
+    if (source_event_id && *source_event_id) doc["source_event_id"] = source_event_id;
 
     doc["timestamp"] = ts;
     doc["source"] = source;
@@ -96,8 +104,11 @@ IaesResult IaesEvent::buildHealth(JsonDocument& doc,
                                   const char* failure_mode,
                                   const char* recommended_action,
                                   const char* source,
-                                  const char* correlation_id) {
-    if (!buildEnvelope(doc, "asset.health", asset, source, correlation_id)) {
+                                  const char* correlation_id,
+                                  const char* event_id,
+                                  const char* source_event_id) {
+    if (!buildEnvelope(doc, "asset.health", asset, source, correlation_id,
+                       event_id, source_event_id)) {
         doc.clear();
         return IaesResult::CLOCK_NOT_SET;
     }

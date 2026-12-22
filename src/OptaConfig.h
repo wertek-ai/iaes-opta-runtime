@@ -66,6 +66,16 @@ enum class ThresholdAction : uint8_t {
     MEASUREMENT_EVENT,  // Emit asset.measurement (force, ignore deadband)
 };
 
+// ─── Alarm State ─────────────────────────────────────────────
+// Which threshold a register is currently past. Runtime state, kept in RAM
+// only: after a restart no alarm is remembered, and a reading still past its
+// threshold enters again.
+enum class AlarmState : uint8_t {
+    NONE = 0,
+    HIGH,       // at or above threshold_high, and not yet recovered
+    LOW,        // at or below threshold_low, and not yet recovered
+};
+
 // ─── Register Mapping ────────────────────────────────────────
 struct RegisterMapping {
     uint16_t        reg;                                 // Starting register address
@@ -78,12 +88,18 @@ struct RegisterMapping {
     float           deadband        = 0.0f;              // Absolute change to trigger event
     float           threshold_high  = NAN;               // Above → health event
     float           threshold_low   = NAN;               // Below → health event
+    // How far back inside a threshold the value must come before the alarm
+    // clears, in the unit of the value. NAN (the default) means "use the
+    // deadband". With both at 0 the alarm clears the moment the value is back
+    // inside the threshold, and a reading that sits on it will chatter.
+    float           hysteresis      = NAN;
     ThresholdAction threshold_action = ThresholdAction::HEALTH_EVENT;
     IaesSeverity    severity        = IaesSeverity::HIGH; // Severity for threshold events
 
     // Runtime state (not from config)
     float           last_value      = NAN;               // Last published value
     unsigned long   last_event_ms   = 0;                 // Last event timestamp
+    AlarmState      alarm           = AlarmState::NONE;  // Threshold currently crossed
 };
 
 // ─── Device Profile ──────────────────────────────────────────

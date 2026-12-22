@@ -34,6 +34,19 @@ jobs:
       # the test, so a reader can reproduce them without this repository.
       - run: pio test -e native
 
+  logic:
+    name: "an alarm is told once entering and once leaving"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install platformio
+      # The runtime's judgment, on the host and with no network: no Modbus
+      # slave, no broker. What it decides is read from the onEvent callback.
+      - run: pio test -e logic
+
   build:
     name: "the examples still build for the Opta"
     runs-on: ubuntu-latest
