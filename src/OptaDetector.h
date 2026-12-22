@@ -33,6 +33,9 @@ struct DetectOutput {
     char            unit[IAES_MAX_UNIT_LEN];
     IaesSeverity    severity;
     bool            threshold_high;     // Which threshold was crossed, or recovered from
+    bool            threshold_removed;  // RECOVERY_EVENT only: the alarm closed because its
+                                        // threshold is no longer configured, not because
+                                        // the reading came back inside it
     float           health_index;       // See healthIndex() -- this runtime's
                                         // own crude reading, not a health model
 };
@@ -49,7 +52,12 @@ public:
      * 1. NAN (a failed read) → nothing, and an open alarm stays open: a read
      *    that failed is not a recovery.
      * 2. In an alarm, and the value is back inside the threshold by more than
-     *    the hysteresis → RECOVERY_EVENT, once, and the alarm closes.
+     *    the hysteresis → RECOVERY_EVENT, once, and the alarm closes. It also
+     *    closes when the value reaches the OPPOSITE threshold, whatever the
+     *    hysteresis: a reading at or below the low threshold is no longer
+     *    above the high one, and a hysteresis wider than the gap between the
+     *    two must not hide that. And it closes, saying so (threshold_removed),
+     *    when its threshold is no longer configured.
      * 3. Not in an alarm, and value >= threshold_high or <= threshold_low →
      *    HEALTH_EVENT, once, and the alarm opens. (2 and 3 can both happen on
      *    one reading: recovery from one threshold, entry into the other.)

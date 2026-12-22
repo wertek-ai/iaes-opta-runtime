@@ -19,6 +19,7 @@ DetectOutput describe(float value, const RegisterMapping& reg) {
     strncpy(out.unit, reg.unit, IAES_MAX_UNIT_LEN - 1);
     out.unit[IAES_MAX_UNIT_LEN - 1] = '\0';
     out.threshold_high = false;
+    out.threshold_removed = false;
     out.severity = reg.severity;
     out.delta = isnan(reg.last_value) ? 0.0f : (value - reg.last_value);
     out.health_index = 1.0f;
@@ -40,21 +41,30 @@ uint8_t OptaDetector::detect(float value, RegisterMapping& reg, DetectOutput out
     uint8_t n = 0;
     const float hysteresis = hysteresisOf(reg);
 
-    // 1. Leaving an alarm. A threshold that is no longer configured cannot be
-    //    exceeded, so its alarm closes too.
+    // 1. Leaving an alarm. Three ways out: the value came back inside the
+    //    threshold by more than the hysteresis; it reached the opposite
+    //    threshold (with a hysteresis wider than the gap between the two, the
+    //    first way would never happen); or the threshold is no longer
+    //    configured, which closes the alarm without claiming a recovery.
+    const bool high_gone = isnan(reg.threshold_high);
+    const bool low_gone  = isnan(reg.threshold_low);
     if (reg.alarm == AlarmState::HIGH &&
-        (isnan(reg.threshold_high) || value < reg.threshold_high - hysteresis)) {
+        (high_gone || value < reg.threshold_high - hysteresis ||
+         (!low_gone && value <= reg.threshold_low))) {
         out[n] = describe(value, reg);
         out[n].result = DetectResult::RECOVERY_EVENT;
         out[n].threshold_high = true;
+        out[n].threshold_removed = high_gone;
         out[n].severity = IaesSeverity::INFO;
         n++;
         reg.alarm = AlarmState::NONE;
     } else if (reg.alarm == AlarmState::LOW &&
-               (isnan(reg.threshold_low) || value > reg.threshold_low + hysteresis)) {
+               (low_gone || value > reg.threshold_low + hysteresis ||
+                (!high_gone && value >= reg.threshold_high))) {
         out[n] = describe(value, reg);
         out[n].result = DetectResult::RECOVERY_EVENT;
         out[n].threshold_high = false;
+        out[n].threshold_removed = low_gone;
         out[n].severity = IaesSeverity::INFO;
         n++;
         reg.alarm = AlarmState::NONE;

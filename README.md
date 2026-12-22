@@ -182,23 +182,32 @@ uint8_t n = detector.detect(value, reg, out);   // 0, 1 or 2 events, in order
 An alarm is a state, not a reading:
 1. A failed read (NAN) yields nothing, and an open alarm stays open.
 2. In an alarm, and the value is back inside the threshold by more than the
-   hysteresis -> `RECOVERY_EVENT`, once.
+   hysteresis -> `RECOVERY_EVENT`, once. The alarm also closes when the value
+   reaches the opposite threshold, whatever the hysteresis, and when its
+   threshold is no longer configured (`threshold_removed`: the event then says
+   that, and does not claim the reading came back).
 3. Not in an alarm, and value >= `threshold_high` or <= `threshold_low` ->
    `HEALTH_EVENT`, once. A jump across both thresholds yields 2 and 3 together.
 4. Otherwise it is a measurement like any other: the first reading, and after
    that any change of `deadband` or more -> `MEASUREMENT_EVENT`.
 
-The runtime publishes a recovery as an `asset.health` event with severity
-`info`, the `correlation_id` of the entry it closes, and `health_index` 1.0 --
-a conventional value, because the schema requires a number: this runtime does
-not measure health. It does not set `source_event_id`.
+The entry correlates to itself, like any event that opens a flow. The runtime
+publishes the recovery as an `asset.health` event with severity `info`, the
+entry's `event_id` as both its `correlation_id` and its `source_event_id`, and
+`health_index` 1.0 -- a conventional value, because the schema requires a
+number: this runtime does not measure health.
+
+A reading is only judged when the pending list has room for what it might
+yield. Otherwise it is left unjudged (`stats().readings_deferred`, and
+`onError` once), so that an alarm is never opened without its entry being
+queued.
 
 What is **not** kept: alarm state lives in RAM. After a restart no alarm is
 remembered; a reading still past its threshold enters again, with a new
 `correlation_id`, and the earlier entry is never closed by this runtime. At most
 `IAES_MAX_OPEN_ALARMS` (32) alarms can be open and still have their recovery
 correlated; past that the entry is emitted all the same, its recovery correlates
-to itself, and `onError` says so.
+to itself and names no source event, and `onError` says so.
 
 Until 2026-12-22 there was no such state: every reading past a threshold was a
 new `asset.health` event, one per poll cycle for as long as it lasted, and

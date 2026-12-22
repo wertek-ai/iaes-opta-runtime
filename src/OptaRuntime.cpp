@@ -229,6 +229,22 @@ uint16_t OptaRuntime::evaluateReading(uint8_t d, uint8_t r, float value) {
     DeviceProfile& device = _config.devices[d];
     if (r >= device.register_count) return 0;
 
+    // A reading is only judged when everything it might yield has somewhere
+    // to go. The detector changes state as it judges -- it opens the alarm --
+    // so an entry judged and then dropped would never be announced again: the
+    // whole alarm would pass in silence. Left unjudged, the same reading (or
+    // the next one) is judged on a later cycle, and still enters.
+    if (_pending_count + IAES_MAX_DETECT > IAES_MAX_PENDING) {
+        _stats.readings_deferred++;
+        if (!_pending_full_reported) {
+            _pending_full_reported = true;
+            if (_error_cb) _error_cb(device.name,
+                "PENDING_FULL: readings are not being evaluated until events are published");
+        }
+        return 0;
+    }
+    _pending_full_reported = false;
+
     DetectOutput outs[IAES_MAX_DETECT];
     const uint8_t n = _detector.detect(value, device.registers[r], outs);
     if (n == 0) {
@@ -238,38 +254,36 @@ uint16_t OptaRuntime::evaluateReading(uint8_t d, uint8_t r, float value) {
 
     uint16_t queued = 0;
     for (uint8_t i = 0; i < n; i++) {
-        // The correlation_id is settled here, at detection, whether or not the
-        // event finds room below: the alarm is open either way, and its
-        // recovery has to find the same id.
-        char correlation[37] = "";
+        // The id of the alarm is the event_id of its entry, generated here so
+        // that the recovery can name it later.
+        char alarm_id[37] = "";
         if (outs[i].result == DetectResult::HEALTH_EVENT) {
             OpenAlarm* slot = openAlarm(d, r);
             if (slot) {
-                IaesEvent::generateUUID(slot->correlation_id, sizeof(slot->correlation_id));
-                memcpy(correlation, slot->correlation_id, sizeof(correlation));
+                IaesEvent::generateUUID(slot->alarm_id, sizeof(slot->alarm_id));
+                memcpy(alarm_id, slot->alarm_id, sizeof(alarm_id));
             } else if (!_open_alarms_full_reported) {
                 _open_alarms_full_reported = true;
                 if (_error_cb) _error_cb(device.name,
-                    "OPEN_ALARMS_FULL: this alarm's recovery will not share its correlation_id");
+                    "OPEN_ALARMS_FULL: this alarm's recovery will not refer to its entry");
             }
         } else if (outs[i].result == DetectResult::RECOVERY_EVENT) {
             OpenAlarm* slot = findOpenAlarm(d, r);
             if (slot) {
-                memcpy(correlation, slot->correlation_id, sizeof(correlation));
+                memcpy(alarm_id, slot->alarm_id, sizeof(alarm_id));
                 slot->used = false;
                 _open_alarms_full_reported = false;
             }
         }
 
-        if (_pending_count < IAES_MAX_PENDING) {
-            PendingEvent& pe = _pending[_pending_count++];
-            pe.device_index = d;
-            pe.register_index = r;
-            pe.detection = outs[i];
-            pe.pending = true;
-            memcpy(pe.correlation_id, correlation, sizeof(pe.correlation_id));
-            queued++;
-        }
+        // Room was checked above, before the detector was asked.
+        PendingEvent& pe = _pending[_pending_count++];
+        pe.device_index = d;
+        pe.register_index = r;
+        pe.detection = outs[i];
+        pe.pending = true;
+        memcpy(pe.alarm_id, alarm_id, sizeof(pe.alarm_id));
+        queued++;
     }
     return queued;
 }
@@ -292,7 +306,7 @@ OpenAlarm* OptaRuntime::openAlarm(uint8_t d, uint8_t r) {
     slot->used = true;
     slot->device_index = d;
     slot->register_index = r;
-    slot->correlation_id[0] = '\0';
+    slot->alarm_id[0] = '\0';
     return slot;
 }
 
@@ -313,8 +327,8 @@ uint16_t OptaRuntime::publishIaes() {
 
         IaesResult built = IaesResult::CLOCK_NOT_SET;
         // Empty means "this event starts its own flow": the builder then
-        // correlates it to itself.
-        const char* correlation = pe.correlation_id[0] ? pe.correlation_id : nullptr;
+        // generates its id and correlates it to itself.
+        const char* alarm_id = pe.alarm_id[0] ? pe.alarm_id : nullptr;
         if (pe.detection.result == DetectResult::RECOVERY_EVENT) {
             // What this runtime knows is that the reading is back inside a
             // threshold somebody configured, and nothing more. So: severity
@@ -326,16 +340,27 @@ uint16_t OptaRuntime::publishIaes() {
             const float threshold = pe.detection.threshold_high
                                       ? reg.threshold_high : reg.threshold_low;
             char action[160];
-            snprintf(action, sizeof(action),
-                     "%s read %.2f %s, back inside the configured threshold of %.2f %s",
-                     pe.detection.measurement_type, pe.detection.value,
-                     pe.detection.unit, threshold, pe.detection.unit);
+            if (pe.detection.threshold_removed) {
+                // The alarm is closed so that nobody is left holding an open
+                // one, but nothing came back inside anything: say what
+                // happened. The schema has no field for this, only the text.
+                snprintf(action, sizeof(action),
+                         "%s alarm closed: its threshold is no longer configured (last reading %.2f %s)",
+                         pe.detection.measurement_type, pe.detection.value,
+                         pe.detection.unit);
+            } else {
+                snprintf(action, sizeof(action),
+                         "%s read %.2f %s, back inside the configured threshold of %.2f %s",
+                         pe.detection.measurement_type, pe.detection.value,
+                         pe.detection.unit, threshold, pe.detection.unit);
+            }
 
+            // Same flow as the entry, and following from it.
             built = IaesEvent::buildHealth(doc, device.asset,
                                            pe.detection.health_index,
                                            pe.detection.severity,
                                            nullptr, action, _config.source,
-                                           correlation);
+                                           alarm_id, nullptr, alarm_id);
         } else if (pe.detection.result == DetectResult::HEALTH_EVENT) {
             // What this runtime knows is that a configured threshold was
             // crossed. That is not a fault classification, so failure_mode
@@ -356,7 +381,7 @@ uint16_t OptaRuntime::publishIaes() {
                                            pe.detection.health_index,
                                            pe.detection.severity,
                                            nullptr, action, _config.source,
-                                           correlation);
+                                           alarm_id, alarm_id);
         } else {
             built = IaesEvent::buildMeasurement(doc, device.asset,
                                                 pe.detection.measurement_type,

@@ -33,6 +33,7 @@ struct RuntimeStats {
     uint32_t polls_total;
     uint32_t events_emitted;
     uint32_t events_suppressed;
+    uint32_t readings_deferred;   // not evaluated: no room to queue what they might yield
     uint32_t modbus_errors;
     uint32_t mqtt_errors;
     unsigned long uptime_ms;
@@ -48,21 +49,23 @@ struct PendingEvent {
     uint8_t      register_index;
     DetectOutput detection;
     bool         pending;
-    // Set on the two events of an alarm (entry and recovery) so that a
-    // consumer can close what it opened. Empty on everything else, and on an
-    // alarm the table below had no room for: the event then correlates to
-    // itself, as any root event does.
-    char         correlation_id[37];
+    // The event_id of the entry that opened the alarm, set on the two events
+    // of an alarm so that a consumer can close what it opened: the entry uses
+    // it as its event_id (and so correlates to itself, as any root event
+    // does); the recovery, as its correlation_id and its source_event_id.
+    // Empty on everything else, and on an alarm the table below had no room
+    // for.
+    char         alarm_id[37];
 };
 
 // ─── Open Alarm ──────────────────────────────────────────────
-// What an alarm's recovery needs from its entry: the correlation_id they
-// share. Kept from the entry until the recovery, in RAM only.
+// What an alarm's recovery needs from its entry: the entry's event_id, which
+// is the correlation_id they share. Kept until the recovery, in RAM only.
 struct OpenAlarm {
     bool    used;
     uint8_t device_index;
     uint8_t register_index;
-    char    correlation_id[37];
+    char    alarm_id[37];
 };
 
 // Alarms that can be open at once and still have their recovery correlated.
@@ -151,6 +154,7 @@ private:
     // Alarms entered and not yet recovered from
     OpenAlarm    _open_alarms[IAES_MAX_OPEN_ALARMS];
     bool         _open_alarms_full_reported = false;
+    bool         _pending_full_reported = false;
 
     OpenAlarm* findOpenAlarm(uint8_t device_index, uint8_t register_index);
     OpenAlarm* openAlarm(uint8_t device_index, uint8_t register_index);

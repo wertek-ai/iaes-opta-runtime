@@ -63,6 +63,11 @@ public:
      * Every field is the caller's. Passing nullptr for failure_mode or
      * recommended_action omits it, which is what the schema expects when there
      * is nothing to say; inventing a value would be worse than saying nothing.
+     *
+     * event_id: a UUID the caller generated beforehand (generateUUID), for
+     * when it has to know the id before the event is built -- an event that
+     * opens a flow others will refer to. nullptr: one is generated here.
+     * source_event_id: the event this one follows from; omitted when nullptr.
      */
     static IaesResult buildHealth(JsonDocument& doc,
                                   const IaesAsset& asset,
@@ -71,7 +76,9 @@ public:
                                   const char* failure_mode,
                                   const char* recommended_action,
                                   const char* source,
-                                  const char* correlation_id = nullptr);
+                                  const char* correlation_id = nullptr,
+                                  const char* event_id = nullptr,
+                                  const char* source_event_id = nullptr);
 
     /** Pseudo-UUID v4: xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx. Needs 37 bytes. */
     static void generateUUID(char* buffer, size_t len);
@@ -115,7 +122,9 @@ private:
                               const char* event_type,
                               const IaesAsset& asset,
                               const char* source,
-                              const char* correlation_id);
+                              const char* correlation_id,
+                              const char* event_id = nullptr,
+                              const char* source_event_id = nullptr);
 
     static uint32_t      _epoch_base;
     static unsigned long _epoch_millis;

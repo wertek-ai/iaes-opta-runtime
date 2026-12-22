@@ -145,6 +145,55 @@ void test_the_deadband_is_the_hysteresis_when_none_is_configured(void) {
     TEST_ASSERT_EQUAL_FLOAT(0.0f, OptaDetector::hysteresisOf(negative));
 }
 
+void test_a_reading_that_wavers_at_the_threshold_is_one_alarm(void) {
+    RegisterMapping reg = aRegister(80.0f, NAN, 5.0f);
+    const float values[] = {80, 79, 80, 75, 74.9f};
+    char story[160];
+    tell(reg, values, 5, story, sizeof(story));
+    // 80 enters (the threshold itself is past it). 79 and the second 80 are
+    // the same alarm. 75 is exactly threshold minus hysteresis, and the
+    // comparison is strict: still open. 74.9 is out.
+    TEST_ASSERT_EQUAL_STRING("entry measurement measurement measurement recovery", story);
+}
+
+void test_a_hysteresis_wider_than_the_gap_does_not_hide_the_opposite_alarm(void) {
+    RegisterMapping reg = aRegister(80.0f, 10.0f, 100.0f);
+    const float values[] = {85, 5, 95};
+    char story[96];
+    tell(reg, values, 3, story, sizeof(story));
+    // By hysteresis alone the high alarm would only clear below -20.
+    TEST_ASSERT_EQUAL_STRING("entry recovery+entry recovery+entry", story);
+    TEST_ASSERT_TRUE(reg.alarm == AlarmState::HIGH);
+}
+
+void test_with_one_threshold_a_huge_hysteresis_just_holds_the_alarm(void) {
+    // No opposite threshold to reach: the alarm stays open until the value is
+    // back by the whole hysteresis, however large. That is what was asked for.
+    RegisterMapping reg = aRegister(80.0f, NAN, 100.0f);
+    const float values[] = {85, 5, -20, -20.5f};
+    char story[96];
+    tell(reg, values, 4, story, sizeof(story));
+    TEST_ASSERT_EQUAL_STRING("entry measurement measurement recovery", story);
+}
+
+void test_a_threshold_taken_away_closes_its_alarm_and_says_so(void) {
+    RegisterMapping reg = aRegister(80.0f, NAN, 5.0f);
+    OptaDetector detector;
+    DetectOutput out[IAES_MAX_DETECT];
+    detector.detect(85.0f, reg, out);
+    reg.threshold_high = NAN;
+    TEST_ASSERT_EQUAL(1, detector.detect(90.0f, reg, out));
+    TEST_ASSERT_TRUE(out[0].result == DetectResult::RECOVERY_EVENT);
+    TEST_ASSERT_TRUE(out[0].threshold_removed);
+    TEST_ASSERT_TRUE(reg.alarm == AlarmState::NONE);
+
+    // An ordinary recovery does not carry the mark.
+    RegisterMapping other = aRegister(80.0f, NAN, 5.0f);
+    detector.detect(85.0f, other, out);
+    detector.detect(60.0f, other, out);
+    TEST_ASSERT_FALSE(out[0].threshold_removed);
+}
+
 void test_what_each_event_carries(void) {
     RegisterMapping reg = aRegister(80.0f, NAN, 5.0f);
     OptaDetector detector;
@@ -184,6 +233,7 @@ struct Seen {
     char   event_type[32];
     char   event_id[40];
     char   correlation_id[40];
+    char   source_event_id[40];
     char   severity[12];
     char   action[160];
     double health_index;
@@ -205,6 +255,7 @@ static void remember(const JsonDocument& doc, const char* event_type) {
     strncpy(s.event_type, event_type, sizeof(s.event_type) - 1);
     strncpy(s.event_id, doc["event_id"] | "", sizeof(s.event_id) - 1);
     strncpy(s.correlation_id, doc["correlation_id"] | "", sizeof(s.correlation_id) - 1);
+    strncpy(s.source_event_id, doc["source_event_id"] | "", sizeof(s.source_event_id) - 1);
     strncpy(s.severity, doc["data"]["severity"] | "", sizeof(s.severity) - 1);
     strncpy(s.action, doc["data"]["recommended_action"] | "", sizeof(s.action) - 1);
     s.has_health_index = doc["data"]["health_index"].is<double>();
@@ -274,9 +325,15 @@ void test_the_recovery_closes_what_the_entry_opened(void) {
     TEST_ASSERT_FALSE(recovery.has_status);
     TEST_ASSERT_FALSE(recovery.has_trend);
 
-    // The two share a correlation_id, and are still two events.
-    TEST_ASSERT_EQUAL(36, strlen(entry.correlation_id));
-    TEST_ASSERT_EQUAL_STRING(entry.correlation_id, recovery.correlation_id);
+    // The entry opens the flow, so it correlates to itself like any root
+    // event, and follows from nothing.
+    TEST_ASSERT_EQUAL(36, strlen(entry.event_id));
+    TEST_ASSERT_EQUAL_STRING(entry.event_id, entry.correlation_id);
+    TEST_ASSERT_EQUAL_STRING("", entry.source_event_id);
+    // The recovery is in that flow and follows from the entry.
+    TEST_ASSERT_EQUAL_STRING(entry.event_id, recovery.correlation_id);
+    TEST_ASSERT_EQUAL_STRING(entry.event_id, recovery.source_event_id);
+    TEST_ASSERT_EQUAL_STRING("", between.source_event_id);
     TEST_ASSERT_TRUE(strcmp(entry.event_id, recovery.event_id) != 0);
     // A measurement starts its own flow, as before.
     TEST_ASSERT_EQUAL_STRING(between.event_id, between.correlation_id);
@@ -295,6 +352,60 @@ void test_a_second_alarm_on_the_same_register_gets_its_own_correlation(void) {
     TEST_ASSERT_EQUAL_STRING(seen[0].correlation_id, seen[1].correlation_id);
     TEST_ASSERT_EQUAL_STRING(seen[2].correlation_id, seen[3].correlation_id);
     TEST_ASSERT_TRUE(strcmp(seen[0].correlation_id, seen[2].correlation_id) != 0);
+}
+
+void test_a_threshold_taken_away_is_told_as_what_it_is(void) {
+    static OptaRuntime runtime;
+    aRuntime(runtime, 1, 1);
+    runtime.evaluateReading(0, 0, 90.0f);
+    runtime.getDevice(0)->registers[0].threshold_high = NAN;
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, 95.0f));
+    runtime.publishIaes();
+
+    TEST_ASSERT_EQUAL(2, seen_count);
+    const Seen& closing = seen[1];
+    TEST_ASSERT_EQUAL_STRING("info", closing.severity);
+    TEST_ASSERT_EQUAL_STRING(
+        "motor_temperature alarm closed: its threshold is no longer configured (last reading 95.00 C)",
+        closing.action);
+    TEST_ASSERT_NULL(strstr(closing.action, "nan"));
+    // Still the same flow: whoever holds the alarm open can close it.
+    TEST_ASSERT_EQUAL_STRING(seen[0].event_id, closing.correlation_id);
+    TEST_ASSERT_EQUAL_STRING(seen[0].event_id, closing.source_event_id);
+}
+
+void test_a_reading_with_nowhere_to_go_is_not_judged(void) {
+    static OptaRuntime runtime;
+    aRuntime(runtime, 2, 32);
+    // A wide deadband, so that the zeros detectChanges() reads below (there is
+    // no Modbus here) say nothing on registers that already have a reading.
+    for (uint8_t d = 0; d < 2; d++)
+        for (uint8_t r = 0; r < 32; r++) runtime.getDevice(d)->registers[r].deadband = 100.0f;
+
+    // 63 first readings: 63 pending events. The room left is one event, and a
+    // reading can yield two.
+    for (uint8_t i = 0; i < 63; i++) {
+        TEST_ASSERT_EQUAL(1, runtime.evaluateReading(i / 32, i % 32, 50.0f));
+    }
+    // The 64th register goes past its threshold now.
+    TEST_ASSERT_EQUAL(0, runtime.evaluateReading(1, 31, 90.0f));
+    TEST_ASSERT_EQUAL(0, runtime.evaluateReading(1, 31, 91.0f));
+    // Not judged: the alarm is NOT open, so the entry is still to come.
+    TEST_ASSERT_TRUE(runtime.getDevice(1)->registers[31].alarm == AlarmState::NONE);
+    TEST_ASSERT_EQUAL(2, runtime.stats().readings_deferred);
+    TEST_ASSERT_EQUAL(1, error_count);   // said once, not per reading
+    TEST_ASSERT_NOT_NULL(strstr(last_error, "PENDING_FULL"));
+
+    // A new cycle makes room (today by discarding what was pending; that is
+    // the next change). The reading is judged, and the alarm enters.
+    runtime.detectChanges();
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(1, 31, 90.0f));
+    TEST_ASSERT_TRUE(runtime.getDevice(1)->registers[31].alarm == AlarmState::HIGH);
+    seen_count = 0;
+    runtime.publishIaes();
+    TEST_ASSERT_TRUE(seen_count >= 1);
+    TEST_ASSERT_EQUAL_STRING("high", seen[seen_count - 1].severity);
+    TEST_ASSERT_EQUAL_STRING(seen[seen_count - 1].event_id, seen[seen_count - 1].correlation_id);
 }
 
 void test_more_open_alarms_than_the_table_holds(void) {
@@ -344,10 +455,16 @@ int main(int, char**) {
     RUN_TEST(test_a_jump_across_both_thresholds_leaves_one_alarm_and_enters_the_other);
     RUN_TEST(test_a_failed_read_is_not_a_recovery);
     RUN_TEST(test_the_deadband_is_the_hysteresis_when_none_is_configured);
+    RUN_TEST(test_a_reading_that_wavers_at_the_threshold_is_one_alarm);
+    RUN_TEST(test_a_hysteresis_wider_than_the_gap_does_not_hide_the_opposite_alarm);
+    RUN_TEST(test_with_one_threshold_a_huge_hysteresis_just_holds_the_alarm);
+    RUN_TEST(test_a_threshold_taken_away_closes_its_alarm_and_says_so);
     RUN_TEST(test_what_each_event_carries);
     RUN_TEST(test_a_reset_forgets_the_alarm);
     RUN_TEST(test_the_recovery_closes_what_the_entry_opened);
     RUN_TEST(test_a_second_alarm_on_the_same_register_gets_its_own_correlation);
+    RUN_TEST(test_a_threshold_taken_away_is_told_as_what_it_is);
+    RUN_TEST(test_a_reading_with_nowhere_to_go_is_not_judged);
     RUN_TEST(test_more_open_alarms_than_the_table_holds);
     return UNITY_END();
 }
