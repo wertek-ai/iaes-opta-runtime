@@ -1320,6 +1320,51 @@ void test_a_reading_that_waited_is_judged_with_the_thresholds_there_are_when_it_
     TEST_ASSERT_EQUAL_STRING("asset.measurement", sent(IAES_MAX_PENDING + 1).event_type);
 }
 
+// ─── Counts a configuration can get wrong ────────────────────
+
+static OptaRuntime* stretch_runtime = nullptr;
+static int          stretch_took = -1;
+
+// Says, from inside onEvent, that a device has one register more than there is
+// room for, and gives a reading for it.
+static void rememberAndStretch(const JsonDocument& doc, const char* event_type) {
+    remember(doc, event_type);
+    if (!stretch_runtime) return;
+    OptaRuntime* runtime = stretch_runtime;
+    stretch_runtime = nullptr;
+    runtime->getDevice(0)->register_count = IAES_MAX_REGISTERS + 1;
+    stretch_took = runtime->evaluateReading(0, IAES_MAX_REGISTERS, 90.0f);
+}
+
+void test_counts_beyond_what_the_tables_hold_are_not_believed(void) {
+    static OptaRuntime runtime;
+    aRuntime(runtime, 2, 2);
+    TEST_ASSERT_TRUE(runtime.begin());
+
+    // A device said to have 33 registers has room for IAES_MAX_REGISTERS.
+    // Until 2026-12-23 the 33rd was judged, in memory that is not a register.
+    runtime.onEvent(rememberAndStretch);
+    stretch_runtime = &runtime; stretch_took = -1;
+    runtime.evaluateReading(0, 1, 10.0f);
+    runtime.publishIaes();
+    TEST_ASSERT_EQUAL(0, stretch_took);
+    TEST_ASSERT_EQUAL(0, runtime.evaluateReading(0, 100, 90.0f));
+    TEST_ASSERT_EQUAL(0, runtime.pendingCount());
+
+    // The same from a configuration loaded whole: 200 devices are
+    // IAES_MAX_DEVICES, and 33 registers are IAES_MAX_REGISTERS.
+    static SiteConfig site;
+    site = SiteConfig();
+    site.device_count = 200;
+    site.devices[0].register_count = IAES_MAX_REGISTERS + 1;
+    runtime.loadSiteConfig(site);
+    TEST_ASSERT_EQUAL(IAES_MAX_DEVICES, runtime.deviceCount());
+    TEST_ASSERT_NULL(runtime.getDevice(IAES_MAX_DEVICES));
+    TEST_ASSERT_EQUAL(IAES_MAX_REGISTERS, runtime.getDevice(0)->register_count);
+    TEST_ASSERT_EQUAL(0, runtime.evaluateReading(IAES_MAX_DEVICES, 0, 90.0f));
+    TEST_ASSERT_EQUAL(0, runtime.evaluateReading(0, IAES_MAX_REGISTERS, 90.0f));
+}
+
 void test_the_clock_keeps_going_past_the_49_days_a_millisecond_counter_holds(void) {
     const unsigned long long day_ms = 86400000ull;
     HostClock::offset_ms = 0;
@@ -1381,6 +1426,7 @@ int main(int, char**) {
     RUN_TEST(test_a_callback_that_reads_again_does_not_cost_an_alarm_its_place);
     RUN_TEST(test_an_event_that_moved_while_onevent_heard_it_is_still_the_one_dealt_with);
     RUN_TEST(test_the_clock_keeps_going_past_the_49_days_a_millisecond_counter_holds);
+    RUN_TEST(test_counts_beyond_what_the_tables_hold_are_not_believed);
     RUN_TEST(test_onerror_hears_that_the_queue_is_full_once_the_reading_is_in_it);
     RUN_TEST(test_an_onerror_that_publishes_is_an_ordinary_caller);
     RUN_TEST(test_every_refusal_and_every_threshold_out_of_order_is_said_once_however_many);

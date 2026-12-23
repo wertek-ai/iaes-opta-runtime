@@ -219,7 +219,7 @@ public:
 
     const RuntimeStats& stats() const { return _stats; }
     DeviceProfile* getDevice(uint8_t index);
-    uint8_t deviceCount() const { return _config.device_count; }
+    uint8_t deviceCount() const { return _config.deviceCount(); }
     void setDebug(bool enabled) { _debug = enabled; }
 
     // ── Callbacks ────────────────────────────────────────────

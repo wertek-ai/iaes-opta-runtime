@@ -22,6 +22,11 @@ OptaRuntime::OptaRuntime() {
 
 void OptaRuntime::loadSiteConfig(const SiteConfig& config) {
     _config = config;
+    // The counts come from outside. What is kept is what there is room for.
+    _config.device_count = _config.deviceCount();
+    for (uint8_t d = 0; d < IAES_MAX_DEVICES; d++) {
+        _config.devices[d].register_count = _config.devices[d].registerCount();
+    }
 }
 
 bool OptaRuntime::addDevice(const DeviceProfile& device) {
@@ -60,7 +65,7 @@ void OptaRuntime::setEpoch(uint32_t epoch_seconds) {
 }
 
 DeviceProfile* OptaRuntime::getDevice(uint8_t index) {
-    if (index >= _config.device_count) return nullptr;
+    if (index >= _config.deviceCount()) return nullptr;
     return &_config.devices[index];
 }
 
@@ -72,9 +77,9 @@ static bool outOfOrder(const RegisterMapping& reg) {
 uint8_t OptaRuntime::checkThresholds() {
     Entered entered(*this);
     uint8_t found = 0;
-    for (uint8_t d = 0; d < _config.device_count; d++) {
+    for (uint8_t d = 0; d < _config.deviceCount(); d++) {
         const DeviceProfile& device = _config.devices[d];
-        for (uint8_t r = 0; r < device.register_count; r++) {
+        for (uint8_t r = 0; r < device.registerCount(); r++) {
             if (outOfOrder(device.registers[r])) found++;
         }
     }
@@ -108,9 +113,9 @@ bool OptaRuntime::say(const char* who, const char* text) {
 // may have changed the thresholds, or had the event sent.
 void OptaRuntime::noteOneThatWaits() {
     while (_thresholds_waiting) {
-        if (_thresholds_d >= _config.device_count) { _thresholds_waiting = false; break; }
+        if (_thresholds_d >= _config.deviceCount()) { _thresholds_waiting = false; break; }
         const DeviceProfile& device = _config.devices[_thresholds_d];
-        if (_thresholds_r >= device.register_count) { _thresholds_d++; _thresholds_r = 0; continue; }
+        if (_thresholds_r >= device.registerCount()) { _thresholds_d++; _thresholds_r = 0; continue; }
         const RegisterMapping& reg = device.registers[_thresholds_r++];
         if (!outOfOrder(reg)) continue;
         char msg[IAES_NOTICE_LEN];
@@ -186,7 +191,7 @@ bool OptaRuntime::begin(byte* mac) {
     // Which wires are actually in use. A repository configured for TCP used to
     // be read over RS485, because nothing consulted DeviceProfile::protocol.
     bool has_rtu = false, has_tcp = false;
-    for (uint8_t i = 0; i < _config.device_count; i++) {
+    for (uint8_t i = 0; i < _config.deviceCount(); i++) {
         if (_config.devices[i].protocol == ModbusProtocol::TCP) has_tcp = true;
         else                                                    has_rtu = true;
     }
@@ -229,7 +234,7 @@ bool OptaRuntime::begin(byte* mac) {
 
     // Reset detector states. No alarm is remembered across a start: a reading
     // still past its threshold enters again, with a new correlation_id.
-    for (uint8_t i = 0; i < _config.device_count; i++) {
+    for (uint8_t i = 0; i < _config.deviceCount(); i++) {
         _detector.resetAll(_config.devices[i]);
     }
     memset(_open_alarms, 0, sizeof(_open_alarms));
@@ -243,7 +248,7 @@ bool OptaRuntime::begin(byte* mac) {
 
     _initialized = true;
     debugPrintf("Ready. %d devices, poll=%lums, publish=%lums",
-                _config.device_count,
+                _config.deviceCount(),
                 (unsigned long)_config.timing.poll_interval_ms,
                 (unsigned long)_config.timing.publish_interval_ms);
     return true;
@@ -279,7 +284,7 @@ void OptaRuntime::poll() {
 
     // Start a new read cycle when poll interval elapses
     if (now - _last_poll >= _config.timing.poll_interval_ms) {
-        _modbus.startCycle(_config.devices, _config.device_count,
+        _modbus.startCycle(_config.devices, _config.deviceCount(),
                            _readings,
                            _config.timing.register_gap_ms,
                            _config.timing.device_gap_ms);
@@ -295,7 +300,7 @@ void OptaRuntime::poll() {
 
 void OptaRuntime::forcePublish() {
     Entered entered(*this);
-    _modbus.startCycle(_config.devices, _config.device_count,
+    _modbus.startCycle(_config.devices, _config.deviceCount(),
                        _readings,
                        _config.timing.register_gap_ms,
                        _config.timing.device_gap_ms);
@@ -317,11 +322,11 @@ uint16_t OptaRuntime::detectChanges() {
     Entered entered(*this);
     uint16_t events = 0;
 
-    for (uint8_t d = 0; d < _config.device_count; d++) {
+    for (uint8_t d = 0; d < _config.deviceCount(); d++) {
         DeviceProfile& device = _config.devices[d];
         if (!device.enabled) continue;
 
-        for (uint8_t r = 0; r < device.register_count; r++) {
+        for (uint8_t r = 0; r < device.registerCount(); r++) {
             events += evaluateReading(d, r, _readings[d][r]);
         }
     }
@@ -330,8 +335,8 @@ uint16_t OptaRuntime::detectChanges() {
 }
 
 uint16_t OptaRuntime::evaluateReading(uint8_t d, uint8_t r, float value) {
-    if (d >= _config.device_count) return 0;
-    if (r >= _config.devices[d].register_count) return 0;
+    if (d >= _config.deviceCount()) return 0;
+    if (r >= _config.devices[d].registerCount()) return 0;
     Entered entered(*this);
 
     const uint32_t at = IaesEvent::now();
