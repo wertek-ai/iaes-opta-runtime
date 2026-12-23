@@ -38,6 +38,8 @@ struct RuntimeStats {
                                   // but alarm events. The first such reading of a register
                                   // is kept and judged later; the ones that come while it
                                   // waits are not judged at all, and are counted here too
+    uint32_t notices_deferred;    // onError notices that found no room to be noted: not marked
+                                  // as said, so the next time the same thing happens says it
     uint32_t modbus_errors;
     uint32_t mqtt_errors;
     unsigned long uptime_ms;
@@ -66,7 +68,9 @@ struct PendingEvent {
     // it.
     uint32_t     detected_at;
     bool         told;      // already handed to onEvent: that happens once
-    bool         refused;   // the builder refused it, and onError already said so
+    bool         refused;   // the builder refused it...
+    bool         refusal_said;  // ...and onError has been told
+    IaesResult   refusal;   // ...for this reason
     // Fixed at detection, so that the event is the same event every time it
     // is built.
     char         event_id[37];
@@ -84,6 +88,10 @@ struct PendingEvent {
 // room for the event. It is kept, with the time it was read, and judged before
 // any later reading of the same register. One per register: while it waits,
 // later readings of that register are not judged (see evaluateReading).
+//
+// What is kept is the reading, not the verdict: when it is taken up it is
+// judged with the thresholds, the hysteresis and the alarm state there are
+// then. A threshold changed while it waited is the one it is judged against.
 struct HeldReading {
     bool     waiting;
     float    value;
@@ -109,6 +117,14 @@ struct OpenAlarm {
 // When it is full the oldest measurement gives way to what comes next; an
 // alarm event never does (see evaluateReading).
 #define IAES_MAX_PENDING  64
+
+// What onError is to be told is noted, and said on the way out of the call
+// that caused it. This many are noted at a time...
+#define IAES_MAX_NOTICES  8
+#define IAES_NOTICE_LEN   120
+// ...and this many are said on the way out of one call, at most: an onError
+// that causes an error every time it is called stops there.
+#define IAES_MAX_NOTICES_PER_CALL  (IAES_MAX_DEVICES * IAES_MAX_REGISTERS + IAES_MAX_PENDING + IAES_MAX_NOTICES)
 
 // ─── Runtime ─────────────────────────────────────────────────
 class OptaRuntime {
@@ -208,6 +224,16 @@ public:
 
     // ── Callbacks ────────────────────────────────────────────
 
+    // onEvent is called while publishIaes() is at work, once per event. It may
+    // call evaluateReading(); a publishIaes() from inside it does nothing.
+    //
+    // onError is never called in the middle of anything. What there is to say
+    // is noted, and said on the way out of the call that caused it -- begin(),
+    // poll(), evaluateReading(), publishIaes(), ... -- when the queue and the
+    // registers are whole again. So onError may call anything: it is an
+    // ordinary caller. Something caused inside onEvent is said when the
+    // publishIaes() that called onEvent is over. At most
+    // IAES_MAX_NOTICES_PER_CALL are said on the way out of one call.
     void onEvent(IaesEventCallback callback) { _event_cb = callback; }
     void onError(IaesErrorCallback callback) { _error_cb = callback; }
 
@@ -258,6 +284,38 @@ private:
     // Callbacks
     IaesEventCallback _event_cb = nullptr;
     IaesErrorCallback _error_cb = nullptr;
+
+    // What onError is to be told, in the order it happened. The text is
+    // copied: not all of it is static.
+    struct Notice {
+        const char* who;
+        char        text[IAES_NOTICE_LEN];
+    };
+    Notice   _notices[IAES_MAX_NOTICES];
+    uint8_t  _notice_count = 0;
+    uint8_t  _depth = 0;                // public calls in progress, one inside another
+    bool     _telling = false;          // tellNotices() is at work
+    // Told one at a time, as onError gets to them, rather than noted all at
+    // once: registers whose thresholds are out of order, from this one on...
+    bool     _thresholds_waiting = false;
+    uint8_t  _thresholds_d = 0, _thresholds_r = 0;
+    // ...and events in the queue the builder refused.
+    bool     _refusals_waiting = false;
+
+    // The one way anything reaches onError. Notes it, to be said on the way
+    // out; false when there was no room to note it (counted in
+    // stats().notices_deferred), so that the caller does not mark it as said.
+    bool say(const char* who, const char* text);
+    void noteOneThatWaits();
+    void tellNotices();
+
+    // Every public call that can have something to say holds one of these. The
+    // last one out says it.
+    struct Entered {
+        OptaRuntime& runtime;
+        explicit Entered(OptaRuntime& r) : runtime(r) { runtime._depth++; }
+        ~Entered() { if (--runtime._depth == 0) runtime.tellNotices(); }
+    };
 
     // Timing (single source of truth — no redundant _last_poll/_last_publish)
     unsigned long _last_poll = 0;

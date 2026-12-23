@@ -64,30 +64,97 @@ DeviceProfile* OptaRuntime::getDevice(uint8_t index) {
     return &_config.devices[index];
 }
 
+static bool outOfOrder(const RegisterMapping& reg) {
+    if (isnan(reg.threshold_low) || isnan(reg.threshold_high)) return false;
+    return !OptaDetector::thresholdsInOrder(reg);
+}
+
 uint8_t OptaRuntime::checkThresholds() {
+    Entered entered(*this);
     uint8_t found = 0;
     for (uint8_t d = 0; d < _config.device_count; d++) {
         const DeviceProfile& device = _config.devices[d];
         for (uint8_t r = 0; r < device.register_count; r++) {
-            const RegisterMapping& reg = device.registers[r];
-            if (isnan(reg.threshold_low) || isnan(reg.threshold_high)) continue;
-            if (OptaDetector::thresholdsInOrder(reg)) continue;
-            found++;
-            if (_error_cb) {
-                char msg[120];
-                snprintf(msg, sizeof(msg),
-                         "THRESHOLDS_NOT_IN_ORDER: %s has threshold_low >= threshold_high",
-                         reg.measurement_type);
-                _error_cb(device.name, msg);
-            }
+            if (outOfOrder(device.registers[r])) found++;
         }
     }
+    // Each is said on the way out, one at a time (noteOneThatWaits).
+    if (found > 0) {
+        _thresholds_d = 0;
+        _thresholds_r = 0;
+        _thresholds_waiting = true;
+    }
     return found;
+}
+
+// ─── What onError is told, and when ──────────────────────────
+
+bool OptaRuntime::say(const char* who, const char* text) {
+    if (!_error_cb) return true;            // nobody to tell: nothing is owed
+    if (_notice_count >= IAES_MAX_NOTICES) {
+        _stats.notices_deferred++;
+        return false;
+    }
+    Notice& n = _notices[_notice_count++];
+    n.who = who;
+    strncpy(n.text, text, sizeof(n.text) - 1);
+    n.text[sizeof(n.text) - 1] = '\0';
+    return true;
+}
+
+// Notes the next thing that is told one at a time, if there is one: a register
+// whose thresholds are out of order, or an event the builder refused. Looked
+// up when onError is about to be told, not before: by then the last onError
+// may have changed the thresholds, or had the event sent.
+void OptaRuntime::noteOneThatWaits() {
+    while (_thresholds_waiting) {
+        if (_thresholds_d >= _config.device_count) { _thresholds_waiting = false; break; }
+        const DeviceProfile& device = _config.devices[_thresholds_d];
+        if (_thresholds_r >= device.register_count) { _thresholds_d++; _thresholds_r = 0; continue; }
+        const RegisterMapping& reg = device.registers[_thresholds_r++];
+        if (!outOfOrder(reg)) continue;
+        char msg[IAES_NOTICE_LEN];
+        snprintf(msg, sizeof(msg),
+                 "THRESHOLDS_NOT_IN_ORDER: %s has threshold_low >= threshold_high",
+                 reg.measurement_type);
+        say(device.name, msg);
+        return;
+    }
+    if (_refusals_waiting) {
+        for (uint16_t i = 0; i < _pending_count; i++) {
+            PendingEvent& pe = _pending[i];
+            if (!pe.refused || pe.refusal_said) continue;
+            pe.refusal_said = true;
+            say(_config.devices[pe.device_index].name, iaesResultToString(pe.refusal));
+            return;
+        }
+        _refusals_waiting = false;
+    }
+}
+
+void OptaRuntime::tellNotices() {
+    // onError may call back in, and that call ends by coming here: it finds
+    // this at work and leaves what it noted to it.
+    if (_telling) return;
+    _telling = true;
+    uint16_t left = IAES_MAX_NOTICES_PER_CALL;
+    while (left > 0) {
+        if (_notice_count == 0) noteOneThatWaits();
+        if (_notice_count == 0) break;
+        // Taken out before it is said: onError may note more.
+        const Notice n = _notices[0];
+        _notice_count--;
+        if (_notice_count > 0) memmove(&_notices[0], &_notices[1], _notice_count * sizeof(Notice));
+        left--;
+        if (_error_cb) _error_cb(n.who, n.text);
+    }
+    _telling = false;
 }
 
 // ─── Lifecycle ───────────────────────────────────────────────
 
 bool OptaRuntime::begin(byte* mac) {
+    Entered entered(*this);
     debugPrint("iaes-opta-runtime v0.2.0 starting...");
 
     // An absolute clock is a precondition, not a nicety. IAES requires an
@@ -96,7 +163,7 @@ bool OptaRuntime::begin(byte* mac) {
     // anyway would mean discovering that one event at a time, in production.
     if (!IaesEvent::clockIsSet()) {
         debugPrint("No clock. Call setEpoch() before begin(): IAES needs a real timestamp.");
-        if (_error_cb) _error_cb("clock", iaesResultToString(IaesResult::CLOCK_NOT_SET));
+        say("clock", iaesResultToString(IaesResult::CLOCK_NOT_SET));
         return false;
     }
 
@@ -108,7 +175,7 @@ bool OptaRuntime::begin(byte* mac) {
         debugPrint("Ethernet DHCP...");
         if (Ethernet.begin(mac) == 0) {
             debugPrint("DHCP failed!");
-            if (_error_cb) _error_cb("ethernet", "DHCP failed");
+            say("ethernet", "DHCP failed");
             return false;
         }
     }
@@ -134,7 +201,7 @@ bool OptaRuntime::begin(byte* mac) {
                               _config.timing.rs485_post_delay_us,
                               _config.timing.modbus_timeout_ms)) {
             debugPrint("Modbus RTU init failed!");
-            if (_error_cb) _error_cb("modbus", "RTU init failed");
+            say("modbus", "RTU init failed");
             return false;
         }
     }
@@ -143,7 +210,7 @@ bool OptaRuntime::begin(byte* mac) {
         debugPrint("Modbus TCP...");
         if (!_modbus.beginTCP(_config.timing.modbus_timeout_ms)) {
             debugPrint("Modbus TCP init failed!");
-            if (_error_cb) _error_cb("modbus", "TCP init failed");
+            say("modbus", "TCP init failed");
             return false;
         }
     }
@@ -186,6 +253,7 @@ bool OptaRuntime::begin(byte* mac) {
 
 void OptaRuntime::poll() {
     if (!_initialized) return;
+    Entered entered(*this);
 
     unsigned long now = millis();
     _stats.uptime_ms = now;
@@ -226,6 +294,7 @@ void OptaRuntime::poll() {
 }
 
 void OptaRuntime::forcePublish() {
+    Entered entered(*this);
     _modbus.startCycle(_config.devices, _config.device_count,
                        _readings,
                        _config.timing.register_gap_ms,
@@ -245,6 +314,7 @@ uint16_t OptaRuntime::detectChanges() {
     // began with `_pending_count = 0`: every poll cycle threw away whatever the
     // last publish had not managed to send, so a broker that was down for a
     // minute lost that minute, alarms included, and nothing counted it.
+    Entered entered(*this);
     uint16_t events = 0;
 
     for (uint8_t d = 0; d < _config.device_count; d++) {
@@ -262,6 +332,7 @@ uint16_t OptaRuntime::detectChanges() {
 uint16_t OptaRuntime::evaluateReading(uint8_t d, uint8_t r, float value) {
     if (d >= _config.device_count) return 0;
     if (r >= _config.devices[d].register_count) return 0;
+    Entered entered(*this);
 
     const uint32_t at = IaesEvent::now();
     HeldReading& held = _held[d][r];
@@ -289,8 +360,7 @@ uint16_t OptaRuntime::evaluateReading(uint8_t d, uint8_t r, float value) {
         held.at = at;
         _stats.readings_deferred++;
         if (!_deferring_reported) {
-            _deferring_reported = true;
-            if (_error_cb) _error_cb(_config.devices[d].name,
+            _deferring_reported = say(_config.devices[d].name,
                 "QUEUE_FULL_OF_ALARMS: a reading that opens or closes an alarm is waiting for room");
         }
         return queued;
@@ -336,13 +406,19 @@ int8_t OptaRuntime::judge(uint8_t d, uint8_t r, float value, uint32_t at) {
             // caller keeps the reading.
             return -1;
         }
+        // Nothing here calls out of the runtime: what dropped() has to say is
+        // noted and said later. Until 2026-12-22 it was said on the spot, and
+        // an onError that brought a reading took the place just made.
         while (free_slots < n) {
+            bool made_room = false;
             for (uint16_t i = 0; i < _pending_count; i++) {
                 if (canGiveWay(i)) {
                     removePending(i);
+                    made_room = true;
                     break;
                 }
             }
+            if (!made_room) return -1;      // counted above: cannot happen
             dropped(device.name);
             free_slots = IAES_MAX_PENDING - _pending_count;
         }
@@ -361,6 +437,8 @@ int8_t OptaRuntime::judge(uint8_t d, uint8_t r, float value, uint32_t at) {
         pe.detected_at = at;
         pe.told = false;
         pe.refused = false;
+        pe.refusal_said = false;
+        pe.refusal = IaesResult::OK;
         pe.alarm_id[0] = '\0';
         // Its id is fixed here, not when it is built: it may be built more
         // than once before it is sent, and it has to be the same event each
@@ -375,8 +453,7 @@ int8_t OptaRuntime::judge(uint8_t d, uint8_t r, float value, uint32_t at) {
             if (slot) {
                 memcpy(slot->alarm_id, pe.event_id, sizeof(slot->alarm_id));
             } else if (!_open_alarms_full_reported) {
-                _open_alarms_full_reported = true;
-                if (_error_cb) _error_cb(device.name,
+                _open_alarms_full_reported = say(device.name,
                     "OPEN_ALARMS_FULL: this alarm's recovery will not refer to its entry");
             }
         } else if (outs[i].result == DetectResult::RECOVERY_EVENT) {
@@ -410,8 +487,7 @@ void OptaRuntime::removePending(uint16_t index) {
 void OptaRuntime::dropped(const char* device_name) {
     _stats.events_dropped++;
     if (!_dropping_reported) {
-        _dropping_reported = true;
-        if (_error_cb) _error_cb(device_name,
+        _dropping_reported = say(device_name,
             "QUEUE_FULL: measurements are being discarded, oldest first");
     }
 }
@@ -444,6 +520,7 @@ uint16_t OptaRuntime::publishIaes() {
     // onEvent may call back into the runtime. A publish inside a publish
     // would send, and remove, events the outer one is still walking.
     if (_publishing) return 0;
+    Entered entered(*this);
 
     uint16_t published = 0;
 
@@ -457,8 +534,7 @@ uint16_t OptaRuntime::publishIaes() {
     // nobody and calling that delivered is how an alarm disappears.
     if (!has_broker && !_event_cb) {
         if (_pending_count > 0 && !_no_destination_reported) {
-            _no_destination_reported = true;
-            if (_error_cb) _error_cb("publish",
+            _no_destination_reported = say("publish",
                 "NO_DESTINATION: no broker is configured and no onEvent is set; events are waiting");
         }
         return 0;
@@ -563,7 +639,9 @@ uint16_t OptaRuntime::publishIaes() {
             // stays: with a clock it can be built on a later pass.
             if (!pep->refused) {
                 pep->refused = true;
-                if (_error_cb) _error_cb(device.name, iaesResultToString(built));
+                pep->refusal = built;
+                pep->refusal_said = false;
+                _refusals_waiting = true;
                 debugPrintf("  !! %s: %s", device.name, iaesResultToString(built));
             }
             i++;

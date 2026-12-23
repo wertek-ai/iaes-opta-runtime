@@ -19,6 +19,8 @@ jobs:
         run: python tools/check_boundary.py
       - name: The standard depends on no infrastructure of ours
         run: python tools/check_frontier.py
+      - name: User code is called from one place per callback
+        run: python tools/check_callbacks.py
 
   conformance:
     name: "content_hash agrees with the other SDKs"

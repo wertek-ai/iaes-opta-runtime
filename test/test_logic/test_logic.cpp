@@ -1057,6 +1057,269 @@ void test_an_event_that_moved_while_onevent_heard_it_is_still_the_one_dealt_with
     TEST_ASSERT_EQUAL(1 + IAES_MAX_PENDING, seen_count);   // nobody heard twice
 }
 
+// ─── onError, and the runtime called from inside it ──────────
+//
+// onError is never called in the middle of anything: what there is to say is
+// noted, and said on the way out of the call the user made, when the queue and
+// the registers are whole again. So an onError that calls back into the
+// runtime is an ordinary caller.
+
+static OptaRuntime* err_runtime = nullptr;      // the runtime to call back into
+static const char*  err_on = nullptr;           // ...the first time an error has this in it
+static uint8_t      err_d = 0, err_r = 0;
+static float        err_value = 0.0f;
+static bool         err_publish = false;        // publish instead of giving a reading
+static int          err_took = -1;              // what that call returned
+static uint16_t     err_pending_then = 0;       // pendingCount() when the error was heard
+static float        err_last_value_then = 0.0f; // registers[0][1].last_value at that moment
+static bool         err_inside_onevent = false; // onEvent is running
+static bool         err_heard_inside_onevent = false;
+static size_t       err_matching = 0;           // errors that had `err_count_text` in them
+static const char*  err_count_text = nullptr;
+static bool         err_check_thresholds_every_time = false;
+
+static void resetErr() {
+    err_runtime = nullptr; err_on = nullptr; err_d = err_r = 0; err_value = 0.0f;
+    err_publish = false; err_took = -1; err_pending_then = 0; err_last_value_then = 0.0f;
+    err_inside_onevent = false; err_heard_inside_onevent = false;
+    err_matching = 0; err_count_text = nullptr; err_check_thresholds_every_time = false;
+}
+
+static void rememberErrorAndCallBack(const char* who, const char* error) {
+    rememberError(who, error);
+    if (err_inside_onevent) err_heard_inside_onevent = true;
+    if (err_count_text && strstr(error, err_count_text)) err_matching++;
+    if (err_check_thresholds_every_time && err_runtime && error_count < 2000) {
+        err_runtime->checkThresholds();
+        return;
+    }
+    if (!err_runtime || !err_on || !strstr(error, err_on)) return;
+    OptaRuntime* runtime = err_runtime;
+    err_runtime = nullptr;                          // the first time only
+    err_pending_then = runtime->pendingCount();
+    err_last_value_then = runtime->getDevice(0)->registers[1].last_value;
+    if (err_publish) {
+        IaesEvent::setEpoch(T0);
+        HostMqttLoopback::link_up = true;
+        err_took = runtime->publishIaes();
+    } else {
+        err_took = runtime->evaluateReading(err_d, err_r, err_value);
+    }
+}
+
+void test_onerror_hears_that_the_queue_is_full_once_the_reading_is_in_it(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 2);
+    HostMqttLoopback::link_up = false;
+    for (int v = 1; v <= IAES_MAX_PENDING; v++) {
+        TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 1, (float)v));
+    }
+
+    // onError, told the queue is full, gives the runtime another reading.
+    resetErr();
+    runtime.onError(rememberErrorAndCallBack);
+    err_runtime = &runtime; err_on = "QUEUE_FULL:"; err_d = 0; err_r = 1; err_value = 75.5f;
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 1, 70.5f));
+
+    // It was told after the reading that filled the queue had its place...
+    TEST_ASSERT_EQUAL_FLOAT(70.5f, err_last_value_then);
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, err_pending_then);
+    // ...so the reading it brought was an ordinary one, judged after it.
+    TEST_ASSERT_EQUAL(1, err_took);
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(2, runtime.stats().events_dropped);
+    TEST_ASSERT_EQUAL(1, error_count);
+
+    HostMqttLoopback::link_up = true;
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.publishIaes());
+    TEST_ASSERT_EQUAL_FLOAT(70.5f, (float)sent(IAES_MAX_PENDING - 2).value);
+    TEST_ASSERT_EQUAL_FLOAT(75.5f, (float)sent(IAES_MAX_PENDING - 1).value);
+}
+
+void test_an_onerror_that_brings_an_alarm_cannot_take_the_place_being_made(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 3, 32);
+    HostMqttLoopback::link_up = false;
+
+    // 63 entries and one measurement: the only event that may give way.
+    for (uint8_t i = 0; i < 63; i++) {
+        TEST_ASSERT_EQUAL(1, runtime.evaluateReading(i / 32, i % 32, 90.0f));
+    }
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(2, 0, 10.0f));
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.pendingCount());
+    const size_t errors_before = error_count;       // the table of open alarms said its piece
+
+    // An entry arrives: the measurement gives way to it. onError, told so,
+    // brings an entry of its own. Until 2026-12-22 it was told while the place
+    // was empty, its entry took it, and the first one looked for room for ever.
+    resetErr();
+    runtime.onError(rememberErrorAndCallBack);
+    err_runtime = &runtime; err_on = "QUEUE_FULL:"; err_d = 2; err_r = 2; err_value = 95.0f;
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(2, 1, 90.0f));
+
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(1, runtime.stats().events_dropped);
+    // The entry onError brought found a queue of nothing but alarm events:
+    // it is kept, like any other.
+    TEST_ASSERT_EQUAL(0, err_took);
+    TEST_ASSERT_EQUAL(1, runtime.stats().readings_deferred);
+    TEST_ASSERT_TRUE(runtime.getDevice(2)->registers[1].alarm == AlarmState::HIGH);
+    TEST_ASSERT_TRUE(runtime.getDevice(2)->registers[2].alarm == AlarmState::NONE);
+    TEST_ASSERT_EQUAL(errors_before + 2, error_count);      // QUEUE_FULL, then QUEUE_FULL_OF_ALARMS
+    TEST_ASSERT_NOT_NULL(strstr(last_error, "QUEUE_FULL_OF_ALARMS"));
+}
+
+void test_an_onerror_that_publishes_is_an_ordinary_caller(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 2);
+    HostMqttLoopback::link_up = false;
+
+    IaesEvent::setEpoch(0);                         // the clock is lost
+    for (int v = 1; v <= 3; v++) runtime.evaluateReading(0, 1, (float)v);
+
+    // The builder refuses all three. onError, told of the first, sets the
+    // clock, finds the broker and publishes.
+    resetErr();
+    runtime.onError(rememberErrorAndCallBack);
+    err_runtime = &runtime; err_on = "CLOCK_NOT_SET"; err_publish = true;
+    TEST_ASSERT_EQUAL(0, runtime.publishIaes());
+
+    // Not a publish inside a publish: the first one was over.
+    TEST_ASSERT_EQUAL(3, err_took);
+    TEST_ASSERT_EQUAL(0, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(3, sentCount());
+    // The other two refusals are not news any more: those events were sent.
+    TEST_ASSERT_EQUAL(1, error_count);
+}
+
+void test_every_refusal_and_every_threshold_out_of_order_is_said_once_however_many(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 32);
+    HostMqttLoopback::link_up = false;
+
+    // Twelve registers with their thresholds out of order: more than the
+    // runtime notes at a time.
+    for (uint8_t r = 0; r < 12; r++) runtime.getDevice(0)->registers[r].threshold_low = 90.0f;
+    TEST_ASSERT_EQUAL(12, runtime.checkThresholds());
+    TEST_ASSERT_EQUAL(12, error_count);
+
+    // And sixty-four events the builder refuses.
+    for (uint8_t r = 12; r < 14; r++) runtime.getDevice(0)->registers[r].deadband = 0.0f;
+    IaesEvent::setEpoch(0);
+    for (int v = 1; v <= IAES_MAX_PENDING; v++) runtime.evaluateReading(0, 13, (float)v);
+    error_count = 0;
+    runtime.publishIaes();
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, error_count);
+    runtime.publishIaes();
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, error_count);       // once each, not once per pass
+    TEST_ASSERT_EQUAL(0, runtime.stats().notices_deferred);
+}
+
+void test_an_onerror_that_causes_an_error_every_time_does_not_go_on_for_ever(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 2);
+    runtime.getDevice(0)->registers[0].threshold_low = 90.0f;       // out of order
+
+    // Told of it, onError checks again -- every time.
+    resetErr();
+    runtime.onError(rememberErrorAndCallBack);
+    err_runtime = &runtime; err_check_thresholds_every_time = true;
+    TEST_ASSERT_EQUAL(1, runtime.checkThresholds());
+    TEST_ASSERT_EQUAL(IAES_MAX_NOTICES_PER_CALL, error_count);
+    err_check_thresholds_every_time = false;
+}
+
+static void rememberAndCauseAnErrorMeanwhile(const JsonDocument& doc, const char* event_type) {
+    remember(doc, event_type);
+    if (!runtime_to_call_back_into) return;
+    OptaRuntime* runtime = runtime_to_call_back_into;
+    runtime_to_call_back_into = nullptr;
+    err_inside_onevent = true;
+    runtime->evaluateReading(0, 1, 70.0f);          // the queue is full: QUEUE_FULL
+    err_inside_onevent = false;
+}
+
+void test_an_error_caused_inside_onevent_is_said_when_the_publish_is_over(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 2);
+    HostMqttLoopback::link_up = false;
+    for (int v = 1; v <= IAES_MAX_PENDING; v++) {
+        TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 1, (float)v));
+    }
+    TEST_ASSERT_EQUAL(0, error_count);
+
+    resetErr();
+    runtime.onError(rememberErrorAndCallBack);
+    runtime.onEvent(rememberAndCauseAnErrorMeanwhile);
+    runtime_to_call_back_into = &runtime;
+    HostMqttLoopback::link_up = true;
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.publishIaes());
+
+    TEST_ASSERT_EQUAL(1, error_count);
+    TEST_ASSERT_NOT_NULL(strstr(last_error, "QUEUE_FULL"));
+    TEST_ASSERT_FALSE(err_heard_inside_onevent);
+}
+
+static void rememberAndFillTheTableTenTimes(const JsonDocument& doc, const char* event_type) {
+    remember(doc, event_type);
+    if (!runtime_to_call_back_into) return;
+    OptaRuntime* runtime = runtime_to_call_back_into;
+    runtime_to_call_back_into = nullptr;
+    // Ten times over: an alarm closes, leaving a place in the table of open
+    // alarms; an entry takes it; and the next entry finds the table full.
+    for (uint8_t k = 0; k < 10; k++) {
+        runtime->evaluateReading(0, k, 60.0f);
+        runtime->evaluateReading(1, k, 90.0f);
+        runtime->evaluateReading(1, 11 + k, 90.0f);
+    }
+}
+
+void test_more_notices_in_one_call_than_are_noted_are_counted_and_said_the_next_time(void) {
+    static OptaRuntime runtime;
+    aRuntime(runtime, 2, 32);                       // no broker: onEvent is the delivery
+    TEST_ASSERT_TRUE(runtime.begin());
+    for (uint8_t r = 0; r < 32; r++) runtime.evaluateReading(0, r, 90.0f);   // the table is full
+    runtime.publishIaes();
+    TEST_ASSERT_EQUAL(0, error_count);
+
+    resetErr();
+    err_count_text = "OPEN_ALARMS_FULL";
+    runtime.onError(rememberErrorAndCallBack);
+    runtime.onEvent(rememberAndFillTheTableTenTimes);
+    runtime_to_call_back_into = &runtime;
+    runtime.evaluateReading(1, 31, 10.0f);
+    runtime.publishIaes();
+
+    // Ten times the table filled inside one call. As many as are noted at a
+    // time were said; the rest were counted, and not marked as said.
+    TEST_ASSERT_EQUAL(IAES_MAX_NOTICES, err_matching);
+    TEST_ASSERT_EQUAL(IAES_MAX_NOTICES, error_count);
+    TEST_ASSERT_EQUAL(10 - IAES_MAX_NOTICES, runtime.stats().notices_deferred);
+
+    // So the next entry that finds the table full says it.
+    runtime.onEvent(remember);
+    runtime.evaluateReading(1, 30, 90.0f);
+    TEST_ASSERT_EQUAL(IAES_MAX_NOTICES + 1, err_matching);
+}
+
+void test_a_reading_that_waited_is_judged_with_the_thresholds_there_are_when_it_is_taken_up(void) {
+    static OptaRuntime runtime;
+    aQueueFullOfAlarms(runtime);
+
+    TEST_ASSERT_EQUAL(0, runtime.evaluateReading(2, 0, 90.0f));     // past 80, and kept
+    runtime.getDevice(2)->registers[0].threshold_high = 100.0f;     // the threshold is raised
+
+    HostMqttLoopback::link_up = true;
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.publishIaes());
+    // Declared limit: what is kept is the reading, not the verdict. Under the
+    // threshold there is now, 90 is a measurement.
+    TEST_ASSERT_EQUAL(2, runtime.evaluateReading(2, 0, 60.0f));
+    TEST_ASSERT_TRUE(runtime.getDevice(2)->registers[0].alarm == AlarmState::NONE);
+    TEST_ASSERT_EQUAL(2, runtime.publishIaes());
+    TEST_ASSERT_EQUAL_STRING("asset.measurement", sent(IAES_MAX_PENDING).event_type);
+    TEST_ASSERT_EQUAL_STRING("asset.measurement", sent(IAES_MAX_PENDING + 1).event_type);
+}
+
 void test_the_clock_keeps_going_past_the_49_days_a_millisecond_counter_holds(void) {
     const unsigned long long day_ms = 86400000ull;
     HostClock::offset_ms = 0;
@@ -1118,5 +1381,13 @@ int main(int, char**) {
     RUN_TEST(test_a_callback_that_reads_again_does_not_cost_an_alarm_its_place);
     RUN_TEST(test_an_event_that_moved_while_onevent_heard_it_is_still_the_one_dealt_with);
     RUN_TEST(test_the_clock_keeps_going_past_the_49_days_a_millisecond_counter_holds);
+    RUN_TEST(test_onerror_hears_that_the_queue_is_full_once_the_reading_is_in_it);
+    RUN_TEST(test_an_onerror_that_publishes_is_an_ordinary_caller);
+    RUN_TEST(test_every_refusal_and_every_threshold_out_of_order_is_said_once_however_many);
+    RUN_TEST(test_an_onerror_that_causes_an_error_every_time_does_not_go_on_for_ever);
+    RUN_TEST(test_an_error_caused_inside_onevent_is_said_when_the_publish_is_over);
+    RUN_TEST(test_more_notices_in_one_call_than_are_noted_are_counted_and_said_the_next_time);
+    RUN_TEST(test_a_reading_that_waited_is_judged_with_the_thresholds_there_are_when_it_is_taken_up);
+    RUN_TEST(test_an_onerror_that_brings_an_alarm_cannot_take_the_place_being_made);
     return UNITY_END();
 }

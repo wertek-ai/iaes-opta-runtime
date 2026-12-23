@@ -222,6 +222,16 @@ wait, and `onError` says `NO_DESTINATION` once.
 `onEvent` may call `evaluateReading()`. A `publishIaes()` from inside `onEvent`
 does nothing.
 
+`onError` is never called in the middle of anything. What there is to say is
+noted and said on the way out of the call that caused it (`begin()`, `poll()`,
+`evaluateReading()`, `publishIaes()`...), when the queue is whole again -- so
+`onError` may call anything in the runtime, like any other caller. Something
+caused inside `onEvent` is said once the publish that called it is over. Eight
+notices are noted at a time; one that finds no room is counted
+(`stats().notices_deferred`) and not marked as said, so the next time the same
+thing happens says it. An `onError` that causes an error every time it is
+called is cut short, not followed for ever.
+
 When the queue is full, the oldest **measurement** in it is discarded to make
 room: `stats().events_dropped` counts them and `onError` says so
 (`QUEUE_FULL`) once per time it fills. An alarm event -- an entry or a
@@ -238,6 +248,10 @@ register are not judged** -- `readings_deferred` counts them too. If the value
 went back inside the threshold and out again in the meantime, that is told as
 one alarm, not two: the entry carries the time of the first excursion and the
 recovery the time of the reading that closed it.
+
+What is kept is the reading, not the verdict. **A reading that waited is judged
+with the thresholds there are when it is taken up**: if a threshold was changed
+while it waited, that is the one it is judged against.
 
 This is **not** store-and-forward. The queue is in RAM: `begin()` empties it,
 and nothing in it survives a restart or a power cut. An outage longer than the
