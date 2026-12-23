@@ -220,7 +220,8 @@ there. With neither a broker nor `onEvent`, there is nowhere to deliver: events
 wait, and `onError` says `NO_DESTINATION` once.
 
 `onEvent` may call `evaluateReading()`. A `publishIaes()` from inside `onEvent`
-does nothing.
+does nothing. One `publishIaes()` deals with what was waiting when it began:
+**what `onEvent` causes to be queued meanwhile goes out in the next one.**
 
 `onError` is never called in the middle of anything. What there is to say is
 noted and said on the way out of the call that caused it (`begin()`, `poll()`,

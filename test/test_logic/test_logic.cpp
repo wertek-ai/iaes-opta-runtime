@@ -1000,20 +1000,24 @@ void test_a_callback_that_reads_again_does_not_cost_an_alarm_its_place(void) {
     runtime.onEvent(rememberAndReadAgain);
     runtime_to_call_back_into = &runtime;
     nested_publish_took = 99;
-    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.publishIaes());
+    // One of the 64 gave way, and what the callback brought waits for the
+    // next publish.
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING - 1, runtime.publishIaes());
 
     TEST_ASSERT_EQUAL(0, nested_publish_took);      // a publish inside a publish does nothing
-    TEST_ASSERT_EQUAL(0, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(1, runtime.pendingCount());
     TEST_ASSERT_EQUAL(1, runtime.stats().events_dropped);
-    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, sentCount());
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING - 1, sentCount());
     // The one being published is the one that was sent...
     TEST_ASSERT_EQUAL_STRING(seen[0].event_id, sent(0).event_id);
     TEST_ASSERT_EQUAL_FLOAT(1.0f, (float)sent(0).value);
     // ...the entry behind it kept its place...
     TEST_ASSERT_EQUAL_STRING("high", sent(1).severity);
     // ...the measurement that gave way was the next oldest (2), and the
-    // reading the callback brought is last.
+    // reading the callback brought goes out next time.
     TEST_ASSERT_EQUAL_FLOAT(3.0f, (float)sent(2).value);
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING - 1, seen_count);
+    TEST_ASSERT_EQUAL(1, runtime.publishIaes());
     TEST_ASSERT_EQUAL_FLOAT(70.0f, (float)sent(IAES_MAX_PENDING - 1).value);
     TEST_ASSERT_EQUAL(IAES_MAX_PENDING, seen_count);
 }
@@ -1045,8 +1049,9 @@ void test_an_event_that_moved_while_onevent_heard_it_is_still_the_one_dealt_with
     TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.pendingCount());
 
     // The pass went on from where the entry now is: the event behind it was
-    // heard in this same pass, not skipped.
-    TEST_ASSERT_EQUAL(1 + IAES_MAX_PENDING, seen_count);
+    // heard in this same pass, not skipped. (All but the reading the callback
+    // brought, which waits for the next.)
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, seen_count);
     TEST_ASSERT_EQUAL_STRING("high", seen[1].severity);
 
     HostMqttLoopback::link_up = true;
@@ -1253,7 +1258,7 @@ void test_an_error_caused_inside_onevent_is_said_when_the_publish_is_over(void) 
     runtime.onEvent(rememberAndCauseAnErrorMeanwhile);
     runtime_to_call_back_into = &runtime;
     HostMqttLoopback::link_up = true;
-    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.publishIaes());
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING - 1, runtime.publishIaes());    // one gave way
 
     TEST_ASSERT_EQUAL(1, error_count);
     TEST_ASSERT_NOT_NULL(strstr(last_error, "QUEUE_FULL"));
@@ -1318,6 +1323,183 @@ void test_a_reading_that_waited_is_judged_with_the_thresholds_there_are_when_it_
     TEST_ASSERT_EQUAL(2, runtime.publishIaes());
     TEST_ASSERT_EQUAL_STRING("asset.measurement", sent(IAES_MAX_PENDING).event_type);
     TEST_ASSERT_EQUAL_STRING("asset.measurement", sent(IAES_MAX_PENDING + 1).event_type);
+}
+
+// ─── What a callback cannot do to a pass, a count or a name ──
+
+static OptaRuntime* feeder_runtime = nullptr;
+static int          feeder_calls = 0;
+
+// Every event it hears, it answers with a reading that is another event.
+static void rememberAndAlwaysReadAgain(const JsonDocument& doc, const char* event_type) {
+    remember(doc, event_type);
+    feeder_calls++;
+    if (feeder_runtime && feeder_calls < 500) {     // 500: so that a test, at least, ends
+        feeder_runtime->evaluateReading(0, 1, (float)(feeder_calls % 2 ? 71 : 72));
+    }
+}
+
+void test_a_publish_deals_with_what_was_waiting_when_it_began_and_then_ends(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 2);
+    for (int v = 1; v <= 3; v++) runtime.evaluateReading(0, 1, (float)v);
+
+    runtime.onEvent(rememberAndAlwaysReadAgain);
+    feeder_runtime = &runtime; feeder_calls = 0;
+    TEST_ASSERT_EQUAL(3, runtime.publishIaes());
+
+    // The three that were there. What onEvent brought meanwhile waits for the
+    // next publish: it has not been heard, and it has not been sent.
+    TEST_ASSERT_EQUAL(3, feeder_calls);
+    TEST_ASSERT_EQUAL(3, sentCount());
+    TEST_ASSERT_EQUAL(3, runtime.pendingCount());
+    TEST_ASSERT_EQUAL_FLOAT(3.0f, (float)sent(2).value);
+
+    feeder_runtime = nullptr;
+    TEST_ASSERT_EQUAL(3, runtime.publishIaes());
+    TEST_ASSERT_EQUAL(0, runtime.pendingCount());
+    TEST_ASSERT_EQUAL_FLOAT(71.0f, (float)sent(3).value);
+}
+
+void test_with_no_broker_a_publish_ends_too(void) {
+    static OptaRuntime runtime;
+    aRuntime(runtime, 1, 2);
+    TEST_ASSERT_TRUE(runtime.begin());
+    for (int v = 1; v <= 3; v++) runtime.evaluateReading(0, 1, (float)v);
+
+    runtime.onEvent(rememberAndAlwaysReadAgain);
+    feeder_runtime = &runtime; feeder_calls = 0;
+    runtime.publishIaes();
+    TEST_ASSERT_EQUAL(3, feeder_calls);
+    TEST_ASSERT_EQUAL(3, runtime.pendingCount());
+    feeder_runtime = nullptr;
+}
+
+void test_what_gives_way_during_a_publish_does_not_let_a_new_event_into_it(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 2);
+    HostMqttLoopback::link_up = false;
+    for (int v = 1; v <= IAES_MAX_PENDING; v++) runtime.evaluateReading(0, 1, (float)v);
+
+    // The queue is full: every reading onEvent brings makes the oldest
+    // measurement still waiting give way. Fewer of the original ones are left
+    // to deal with -- and none of the new ones takes their turn.
+    HostMqttLoopback::link_up = true;
+    runtime.onEvent(rememberAndAlwaysReadAgain);
+    feeder_runtime = &runtime; feeder_calls = 0;
+    const uint16_t took = runtime.publishIaes();
+    feeder_runtime = nullptr;
+
+    TEST_ASSERT_EQUAL(feeder_calls, took);
+    TEST_ASSERT_TRUE(took < IAES_MAX_PENDING);
+    for (uint16_t k = 0; k < took; k++) {
+        const float v = (float)sent(k).value;
+        TEST_ASSERT_TRUE_MESSAGE(v != 71.0f && v != 72.0f, "an event born during the publish was sent in it");
+    }
+    TEST_ASSERT_EQUAL(took, runtime.pendingCount());       // one brought per one heard
+}
+
+static OptaRuntime* once_runtime = nullptr;
+static int          once_what = 0;      // 1: begin()   2: a reading that opens an alarm
+
+static void rememberAndOnce(const JsonDocument& doc, const char* event_type) {
+    remember(doc, event_type);
+    if (!once_runtime) return;
+    OptaRuntime* runtime = once_runtime;
+    once_runtime = nullptr;
+    if (once_what == 1) runtime->begin();
+    if (once_what == 2) runtime->evaluateReading(0, 0, 90.0f);
+}
+
+void test_begin_from_inside_onevent_ends_the_publish_with_nothing_left(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 2);
+    for (int v = 1; v <= 3; v++) runtime.evaluateReading(0, 1, (float)v);
+
+    runtime.onEvent(rememberAndOnce);
+    once_runtime = &runtime; once_what = 1;
+    TEST_ASSERT_EQUAL(0, runtime.publishIaes());    // begin() emptied the queue
+    TEST_ASSERT_EQUAL(1, seen_count);
+    TEST_ASSERT_EQUAL(0, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(0, sentCount());
+
+    // And the runtime goes on as after any begin().
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 1, 5.0f));
+    TEST_ASSERT_EQUAL(1, runtime.publishIaes());
+}
+
+void test_an_alarm_born_during_a_publish_waits_behind_what_was_there(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 1, 2);
+    for (int v = 1; v <= 3; v++) runtime.evaluateReading(0, 1, (float)v);
+
+    runtime.onEvent(rememberAndOnce);
+    once_runtime = &runtime; once_what = 2;
+    TEST_ASSERT_EQUAL(3, runtime.publishIaes());
+    // None of the three was passed over for it, and it was not sent ahead of
+    // its turn: it is an event like any other, at the end of the queue.
+    for (int k = 0; k < 3; k++) TEST_ASSERT_EQUAL_FLOAT((float)(k + 1), (float)sent(k).value);
+    TEST_ASSERT_EQUAL(1, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(3, seen_count);
+
+    TEST_ASSERT_EQUAL(1, runtime.publishIaes());
+    TEST_ASSERT_EQUAL_STRING("high", sent(3).severity);
+}
+
+void test_no_call_went_deeper_than_three(void) {
+    // Every test above has run: onEvent calling evaluateReading and begin,
+    // onError calling whatever it liked. A public call inside a public call
+    // inside a public call is as deep as the design goes.
+    TEST_ASSERT_TRUE(OptaRuntime::deepestCall() >= 2);
+    TEST_ASSERT_TRUE(OptaRuntime::deepestCall() <= 3);
+}
+
+void test_every_register_can_have_its_thresholds_out_of_order_and_each_is_said(void) {
+    static OptaRuntime runtime;
+    aRuntime(runtime, IAES_MAX_DEVICES, IAES_MAX_REGISTERS);
+    for (uint8_t d = 0; d < IAES_MAX_DEVICES; d++) {
+        for (uint8_t r = 0; r < IAES_MAX_REGISTERS; r++) {
+            runtime.getDevice(d)->registers[r].threshold_low = 90.0f;
+        }
+    }
+    // 256 of them: one more than a byte counts.
+    TEST_ASSERT_EQUAL(IAES_MAX_DEVICES * IAES_MAX_REGISTERS, runtime.checkThresholds());
+    TEST_ASSERT_EQUAL(IAES_MAX_DEVICES * IAES_MAX_REGISTERS, error_count);
+}
+
+static char   who_heard[4][40];
+static size_t who_count = 0;
+static OptaRuntime* renamer_runtime = nullptr;
+
+static void rememberWhoAndRename(const char* who, const char* error) {
+    rememberError(who, error);
+    if (who_count < 4) strncpy(who_heard[who_count++], who, sizeof(who_heard[0]) - 1);
+    if (renamer_runtime) {
+        strcpy(renamer_runtime->getDevice(1)->name, "Renamed");
+        renamer_runtime = nullptr;
+    }
+}
+
+void test_a_notice_names_the_device_as_it_was_called_when_it_happened(void) {
+    static OptaRuntime runtime;
+    aRuntimeWithABroker(runtime, 2, 32);
+    HostMqttLoopback::link_up = false;
+    // The table of open alarms full, and the queue full.
+    for (uint8_t r = 0; r < 32; r++) runtime.evaluateReading(0, r, 90.0f);
+    for (uint8_t r = 0; r < 32; r++) runtime.evaluateReading(1, r, 10.0f);
+    TEST_ASSERT_EQUAL(IAES_MAX_PENDING, runtime.pendingCount());
+    TEST_ASSERT_EQUAL(0, error_count);
+
+    // One entry more: a measurement gives way (QUEUE_FULL) and the table has
+    // no room for it (OPEN_ALARMS_FULL). Two notices of one call; the onError
+    // that hears the first renames the device.
+    memset(who_heard, 0, sizeof(who_heard)); who_count = 0;
+    runtime.onError(rememberWhoAndRename);
+    renamer_runtime = &runtime;
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(1, 0, 90.0f));
+    TEST_ASSERT_EQUAL(2, who_count);
+    TEST_ASSERT_EQUAL_STRING("Simulated drive", who_heard[0]);
+    TEST_ASSERT_EQUAL_STRING("Simulated drive", who_heard[1]);
 }
 
 // ─── Counts a configuration can get wrong ────────────────────
@@ -1435,5 +1617,13 @@ int main(int, char**) {
     RUN_TEST(test_more_notices_in_one_call_than_are_noted_are_counted_and_said_the_next_time);
     RUN_TEST(test_a_reading_that_waited_is_judged_with_the_thresholds_there_are_when_it_is_taken_up);
     RUN_TEST(test_an_onerror_that_brings_an_alarm_cannot_take_the_place_being_made);
+    RUN_TEST(test_a_publish_deals_with_what_was_waiting_when_it_began_and_then_ends);
+    RUN_TEST(test_with_no_broker_a_publish_ends_too);
+    RUN_TEST(test_what_gives_way_during_a_publish_does_not_let_a_new_event_into_it);
+    RUN_TEST(test_begin_from_inside_onevent_ends_the_publish_with_nothing_left);
+    RUN_TEST(test_an_alarm_born_during_a_publish_waits_behind_what_was_there);
+    RUN_TEST(test_every_register_can_have_its_thresholds_out_of_order_and_each_is_said);
+    RUN_TEST(test_a_notice_names_the_device_as_it_was_called_when_it_happened);
+    RUN_TEST(test_no_call_went_deeper_than_three);
     return UNITY_END();
 }

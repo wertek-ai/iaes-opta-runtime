@@ -70,6 +70,7 @@ struct PendingEvent {
     bool         told;      // already handed to onEvent: that happens once
     bool         refused;   // the builder refused it...
     bool         refusal_said;  // ...and onError has been told
+    bool         fresh;     // queued while a publish was at work: it waits for the next
     IaesResult   refusal;   // ...for this reason
     // Fixed at detection, so that the event is the same event every time it
     // is built.
@@ -125,6 +126,13 @@ struct OpenAlarm {
 // ...and this many are said on the way out of one call, at most: an onError
 // that causes an error every time it is called stops there.
 #define IAES_MAX_NOTICES_PER_CALL  (IAES_MAX_DEVICES * IAES_MAX_REGISTERS + IAES_MAX_PENDING + IAES_MAX_NOTICES)
+
+// What counts these, and how far it counts.
+static_assert(IAES_MAX_PENDING < 65536, "the queue is counted in a uint16_t");
+static_assert(IAES_MAX_NOTICES_PER_CALL < 65536, "notices per call are counted in a uint16_t");
+static_assert(IAES_MAX_DEVICES * IAES_MAX_REGISTERS < 65536, "registers out of order are counted in a uint16_t");
+static_assert(IAES_MAX_NOTICES < 256, "notices noted are counted in a uint8_t");
+static_assert(IAES_MAX_DETECT < 128, "what one reading yields is returned in an int8_t");
 
 // ─── Runtime ─────────────────────────────────────────────────
 class OptaRuntime {
@@ -198,6 +206,10 @@ public:
      * many the broker took. Called from inside onEvent it does nothing and
      * returns 0.
      *
+     * One call deals with what was waiting when it began, and ends. What is
+     * queued while it is at work -- by an onEvent that gives a reading --
+     * waits for the next call: it is neither heard nor sent in this one.
+     *
      * This is a queue in RAM, not store-and-forward: begin() empties it, and
      * nothing in it survives a restart or a power cut.
      */
@@ -213,11 +225,14 @@ public:
      * (see OptaDetector::thresholdsInOrder for how). begin() calls this; call
      * it again after changing thresholds on a running runtime.
      */
-    uint8_t checkThresholds();
+    uint16_t checkThresholds();
 
     // ── Statistics & Access ──────────────────────────────────
 
     const RuntimeStats& stats() const { return _stats; }
+    // The most public calls there have been one inside another, in any
+    // runtime, since the program started. For tests: by design it is 3 at most.
+    static uint8_t deepestCall() { return _deepest; }
     DeviceProfile* getDevice(uint8_t index);
     uint8_t deviceCount() const { return _config.deviceCount(); }
     void setDebug(bool enabled) { _debug = enabled; }
@@ -288,12 +303,15 @@ private:
     // What onError is to be told, in the order it happened. The text is
     // copied: not all of it is static.
     struct Notice {
-        const char* who;
+        // Both copied. The text is not always static, and the name is the
+        // device's as it was when this happened: onError may rename it.
+        char        who[IAES_MAX_NAME_LEN];
         char        text[IAES_NOTICE_LEN];
     };
     Notice   _notices[IAES_MAX_NOTICES];
     uint8_t  _notice_count = 0;
     uint8_t  _depth = 0;                // public calls in progress, one inside another
+    static uint8_t _deepest;
     bool     _telling = false;          // tellNotices() is at work
     // Told one at a time, as onError gets to them, rather than noted all at
     // once: registers whose thresholds are out of order, from this one on...
@@ -313,7 +331,9 @@ private:
     // last one out says it.
     struct Entered {
         OptaRuntime& runtime;
-        explicit Entered(OptaRuntime& r) : runtime(r) { runtime._depth++; }
+        explicit Entered(OptaRuntime& r) : runtime(r) {
+            if (++runtime._depth > _deepest) _deepest = runtime._depth;
+        }
         ~Entered() { if (--runtime._depth == 0) runtime.tellNotices(); }
     };
 

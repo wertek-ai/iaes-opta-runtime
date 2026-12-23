@@ -74,9 +74,13 @@ static bool outOfOrder(const RegisterMapping& reg) {
     return !OptaDetector::thresholdsInOrder(reg);
 }
 
-uint8_t OptaRuntime::checkThresholds() {
+uint8_t OptaRuntime::_deepest = 0;
+
+uint16_t OptaRuntime::checkThresholds() {
     Entered entered(*this);
-    uint8_t found = 0;
+    // Every register can be out of order: IAES_MAX_DEVICES * IAES_MAX_REGISTERS
+    // of them, which a byte does not count.
+    uint16_t found = 0;
     for (uint8_t d = 0; d < _config.deviceCount(); d++) {
         const DeviceProfile& device = _config.devices[d];
         for (uint8_t r = 0; r < device.registerCount(); r++) {
@@ -101,7 +105,8 @@ bool OptaRuntime::say(const char* who, const char* text) {
         return false;
     }
     Notice& n = _notices[_notice_count++];
-    n.who = who;
+    strncpy(n.who, who, sizeof(n.who) - 1);
+    n.who[sizeof(n.who) - 1] = '\0';
     strncpy(n.text, text, sizeof(n.text) - 1);
     n.text[sizeof(n.text) - 1] = '\0';
     return true;
@@ -444,6 +449,7 @@ int8_t OptaRuntime::judge(uint8_t d, uint8_t r, float value, uint32_t at) {
         pe.refused = false;
         pe.refusal_said = false;
         pe.refusal = IaesResult::OK;
+        pe.fresh = _publishing;
         pe.alarm_id[0] = '\0';
         // Its id is fixed here, not when it is built: it may be built more
         // than once before it is sent, and it has to be the same event each
@@ -550,9 +556,19 @@ uint16_t OptaRuntime::publishIaes() {
     // Reuse one JsonDocument for all events (avoids repeated heap alloc/free)
     JsonDocument doc;
 
+    // This call deals with what is waiting now. onEvent may give the runtime
+    // readings, and what they yield is queued behind all of it -- the queue
+    // only grows at its end, and what gives way leaves the rest in order --
+    // marked as born during a publish. The first such event is where this
+    // call ends. Until 2026-12-23 the walk went on to the end of the queue,
+    // whatever was added to it meanwhile: an onEvent that answered every event
+    // with a reading kept it walking for ever.
+    for (uint16_t k = 0; k < _pending_count; k++) _pending[k].fresh = false;
+
     uint16_t i = 0;
     while (i < _pending_count) {
         PendingEvent* pep = &_pending[i];
+        if (pep->fresh) break;
 
         // Already handed to onEvent, and nowhere to send it: nothing to do
         // with it on this pass.

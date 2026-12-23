@@ -19,7 +19,7 @@ jobs:
         run: python tools/check_boundary.py
       - name: The standard depends on no infrastructure of ours
         run: python tools/check_frontier.py
-      - name: User code is called from one place per callback
+      - name: User code is called from one place per callback, and counts are read through what bounds them
         run: python tools/check_callbacks.py
 
   conformance:
