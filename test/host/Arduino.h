@@ -39,10 +39,20 @@ typedef uint8_t byte;
 template <typename T> inline T min(T a, T b) { return a < b ? a : b; }
 template <typename T> inline T max(T a, T b) { return a > b ? a : b; }
 
+// Time a test adds to the clock, so that it can let weeks go by. And millis()
+// is 32 bits wide here whatever the host's unsigned long is, as on the board:
+// it goes back to zero after 49.7 days, and code that forgets it should fail
+// on a laptop too.
+struct HostClock {
+    static inline unsigned long long offset_ms = 0;
+};
+
 inline unsigned long millis() {
     using namespace std::chrono;
     static const auto t0 = steady_clock::now();
-    return (unsigned long)duration_cast<milliseconds>(steady_clock::now() - t0).count();
+    const unsigned long long real =
+        (unsigned long long)duration_cast<milliseconds>(steady_clock::now() - t0).count();
+    return (unsigned long)(uint32_t)(real + HostClock::offset_ms);
 }
 
 inline unsigned long micros() {

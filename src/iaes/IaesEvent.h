@@ -148,7 +148,7 @@ private:
                               uint32_t at_epoch = 0);
 
     static uint32_t      _epoch_base;
-    static unsigned long _epoch_millis;
+    static uint32_t      _epoch_millis;
     static bool          _seeded;
 };
 

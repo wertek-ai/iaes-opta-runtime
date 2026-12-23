@@ -12,7 +12,7 @@
 #include <string.h>
 
 uint32_t IaesEvent::_epoch_base = 0;
-unsigned long IaesEvent::_epoch_millis = 0;
+uint32_t IaesEvent::_epoch_millis = 0;
 bool IaesEvent::_seeded = false;
 
 const char* iaesResultToString(IaesResult r) {
@@ -197,7 +197,7 @@ void IaesEvent::generateUUID(char* buffer, size_t len) {
 
 void IaesEvent::setEpoch(uint32_t epoch_seconds) {
     _epoch_base = epoch_seconds;
-    _epoch_millis = millis();
+    _epoch_millis = (uint32_t)millis();
     seedRandom();
 }
 
@@ -207,9 +207,18 @@ bool IaesEvent::clockIsSet() {
 
 uint32_t IaesEvent::now() {
     if (_epoch_base == 0) return 0;
-    // millis() rollover safe: unsigned subtraction wraps correctly
-    const uint32_t elapsed_s = (millis() - _epoch_millis) / 1000;
-    return _epoch_base + elapsed_s;
+    // millis() is a 32-bit counter of milliseconds: it goes back to zero every
+    // 49.7 days. The subtraction below is right across ONE such turn and no
+    // more, so the whole seconds that have gone by are moved into the base on
+    // every call and the difference never grows that large -- as long as this
+    // is called at least once every 49 days, which the runtime does on every
+    // reading. Until 2026-12-22 the base stayed where setEpoch() left it, and
+    // 49.7 days later the clock went back to that moment.
+    const uint32_t elapsed_ms = (uint32_t)millis() - _epoch_millis;
+    const uint32_t whole_s = elapsed_ms / 1000u;
+    _epoch_base += whole_s;
+    _epoch_millis += whole_s * 1000u;
+    return _epoch_base;
 }
 
 bool IaesEvent::getTimestamp(char* buffer, size_t len) {

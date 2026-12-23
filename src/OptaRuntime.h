@@ -34,7 +34,10 @@ struct RuntimeStats {
     uint32_t events_emitted;
     uint32_t events_suppressed;
     uint32_t events_dropped;      // measurements discarded because the queue was full
-    uint32_t readings_deferred;   // not evaluated: the queue held nothing but alarm events
+    uint32_t readings_deferred;   // not judged when they were read: the queue held nothing
+                                  // but alarm events. The first such reading of a register
+                                  // is kept and judged later; the ones that come while it
+                                  // waits are not judged at all, and are counted here too
     uint32_t modbus_errors;
     uint32_t mqtt_errors;
     unsigned long uptime_ms;
@@ -51,9 +54,16 @@ struct PendingEvent {
     uint8_t      device_index;
     uint8_t      register_index;
     DetectOutput detection;
+    // Whose event it is and who says so, as they were when it was detected.
+    // Copied, not looked up when the event is built: the configuration can
+    // change while the event waits, and the same event_id must not arrive
+    // under another asset.
+    IaesAsset    asset;
+    char         source[IAES_MAX_SOURCE_LEN];
     // When it was detected, in seconds since 1970 (IaesEvent::now()): the
     // timestamp of the event, however much later it is sent. 0: there was no
-    // clock then, and the event takes the time it is built.
+    // clock then; it takes the time of the first pass that has one, and keeps
+    // it.
     uint32_t     detected_at;
     bool         told;      // already handed to onEvent: that happens once
     bool         refused;   // the builder refused it, and onError already said so
@@ -67,6 +77,17 @@ struct PendingEvent {
     // source_event_id. Empty on everything else, and on a recovery whose
     // entry the table below had no room for.
     char         alarm_id[37];
+};
+
+// ─── Held Reading ────────────────────────────────────────────
+// A reading that would have opened or closed an alarm when the queue had no
+// room for the event. It is kept, with the time it was read, and judged before
+// any later reading of the same register. One per register: while it waits,
+// later readings of that register are not judged (see evaluateReading).
+struct HeldReading {
+    bool     waiting;
+    float    value;
+    uint32_t at;        // IaesEvent::now() when it was read
 };
 
 // ─── Open Alarm ──────────────────────────────────────────────
@@ -136,8 +157,17 @@ public:
      * and onError once per time it fills); an alarm event -- an entry or a
      * recovery -- is never discarded. If the queue holds nothing but alarm
      * events, a measurement is itself discarded, and a reading that would
-     * yield an alarm event is left unjudged (stats().readings_deferred) so
-     * that it is judged, and told, once there is room.
+     * yield an alarm event is KEPT, with the time it was read, and judged on
+     * the next call for that register that finds room -- before the reading
+     * that call brings. So an alarm that came while there was no room is still
+     * told, from when it began, even if it had gone by the time there was.
+     *
+     * One reading is kept per register. Those that come for that register
+     * while it waits are not judged (stats().readings_deferred counts them
+     * and the one kept): if the value went back and out again meanwhile, that
+     * is told as one alarm, not two.
+     *
+     * May be called from inside onEvent.
      */
     uint16_t evaluateReading(uint8_t device_index, uint8_t register_index, float value);
 
@@ -147,7 +177,10 @@ public:
      * again on the next call with the same event_id and the time it was
      * detected. onEvent hears each event once, the first time it is built.
      * With no broker configured, onEvent is the delivery and the event leaves
-     * the queue there. Returns how many the broker took.
+     * the queue there. With neither a broker nor onEvent there is nowhere to
+     * deliver: events wait, and onError says NO_DESTINATION once. Returns how
+     * many the broker took. Called from inside onEvent it does nothing and
+     * returns 0.
      *
      * This is a queue in RAM, not store-and-forward: begin() empties it, and
      * nothing in it survives a restart or a power cut.
@@ -198,6 +231,20 @@ private:
     bool         _dropping_reported = false;
     bool         _deferring_reported = false;
 
+    bool         _no_destination_reported = false;
+    bool         _publishing = false;       // inside publishIaes()
+    // The event_id of the event onEvent is hearing right now, or nullptr. That
+    // event is not one that may give way.
+    const char*  _in_flight = nullptr;
+
+    // Readings waiting to be judged, one per register
+    HeldReading  _held[IAES_MAX_DEVICES][IAES_MAX_REGISTERS];
+
+    // Judges one reading and queues what it yields, stamped `at`. Returns the
+    // number of events queued, or -1 when it yields an alarm event and the
+    // queue has no room for it: nothing was judged, and no state changed.
+    int8_t judge(uint8_t device_index, uint8_t register_index, float value, uint32_t at);
+    bool canGiveWay(uint16_t index) const;
     void removePending(uint16_t index);
     void dropped(const char* device_name);
 
