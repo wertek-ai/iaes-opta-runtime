@@ -280,30 +280,35 @@ not that anybody received it.
 ### Limits
 
 What the queue does is described above for a configuration that stays as
-`begin()` found it. The runtime does not check any of the following; they are
-conditions of use.
+`begin()` found it. The runtime checks none of the following; they are
+conditions of use. Each says whether a test in `test/test_logic` holds it.
 
 - **Broker, topic prefix, and the number and order of devices and registers
   are the ones `begin()` saw.** To change them, call `begin()` again -- which
   empties the queue, alarm events included, and forgets open alarms and
-  readings kept waiting. The exception is taking the broker away, described
-  above. Threshold values can be edited in place (`getDevice()`) at any time.
-- **Set or clear `onEvent` and `onError` between calls to the runtime**, not
-  from inside a callback.
+  readings kept waiting (tested). The exception is taking the broker away,
+  described above (tested). Threshold values can be edited in place
+  (`getDevice()`) at any time (tested). What happens if one of the others is
+  changed without `begin()` is not tested and not promised.
+- **Set or clear `onEvent` and `onError` between calls to the runtime.** Doing
+  it from inside a callback is not tested.
 - **Names are expected to be printable and to hold no `"` or `\`** -- the
   source, the asset fields, the measurement type, the unit. Each such character
-  takes two bytes in the message. The message buffer is 768 bytes; an alarm
-  event with every name at its full length is close to that, and one that does
-  not fit is refused by the client on every publish (`stats().mqtt_errors`) and
-  keeps its place in the queue.
-- **The same event can arrive twice.** A send that failed after bytes left is
-  tried again; both copies carry the same `event_id`.
-- **After a send fails, the publish goes on to the events behind it.** So an
-  event can reach the broker before one detected earlier -- a recovery before
-  its entry. Each carries its own timestamp, and a recovery names its entry in
-  `correlation_id`.
+  takes two bytes in the message, and the message buffer holds 767. Measured in
+  a test: a recovery with every name at its full length and its text full is
+  758 bytes, and with ten `"` in its names the client refuses it on every
+  publish (`stats().mqtt_errors`) and it keeps its place in the queue. Names
+  are not checked when they are configured.
+- **After a send fails, the publish goes on to the events behind it** (tested).
+  So an event can reach the broker before one detected earlier -- a recovery
+  before its entry. Each carries its own timestamp, and a recovery names its
+  entry in `correlation_id`.
+- **The same event can arrive twice**, with the same `event_id`: a send that
+  failed is tried again, and the client cannot tell whether bytes had already
+  left. Not tested: the test broker either takes a message or does not.
 - `tools/check_callbacks.py`, which CI runs, reads source text line by line. It
-  is a second net, not a proof: it does not understand string literals.
+  is a second net, not a proof: it does not understand string literals, and
+  nothing tests the checker itself.
 
 The clock is `setEpoch()` plus `millis()`, which goes back to zero every 49.7
 days. The runtime carries it across that as long as it is polling; a sketch

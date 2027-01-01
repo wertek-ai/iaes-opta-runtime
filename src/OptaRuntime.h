@@ -185,9 +185,10 @@ public:
      * and onError once per time it fills); an alarm event -- an entry or a
      * recovery -- is never discarded. If the queue holds nothing but alarm
      * events, a measurement is itself discarded, and a reading that would
-     * yield an alarm event is KEPT, with the time it was read, and judged on
-     * the next call for that register that finds room -- before the reading
-     * that call brings. So an alarm that came while there was no room is still
+     * yield an alarm event is KEPT, with the time it was read, and judged
+     * when there is room for all it yields: on the next call for that register
+     * -- before the reading that call brings -- or as a publishIaes() ends,
+     * whichever comes first. So an alarm that came while there was no room is still
      * told, from when it began, even if it had gone by the time there was.
      *
      * One reading is kept per register. Those that come for that register

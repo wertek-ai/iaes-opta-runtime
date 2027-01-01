@@ -1799,6 +1799,77 @@ void test_one_publish_takes_up_every_reading_that_waited_before_onerror_hears_of
     TEST_ASSERT_EQUAL(0, runtime.pendingCount());
 }
 
+// ─── How large an event can be ───────────────────────────────
+
+// A runtime with one register and every name as long as its field holds. The
+// first `marks` characters of asset name, plant and area are `"`, which the
+// message writes as two bytes each.
+static void aRuntimeWithTheLongestNames(OptaRuntime& runtime, size_t marks) {
+    seen_count = 0;
+    error_count = 0;
+    HostMqttLoopback::reset();
+    HostMqttLoopback::enabled = true;
+    IaesEvent::setEpoch(T0);
+    runtime.setSource(std::string(IAES_MAX_SOURCE_LEN - 1, 's').c_str());
+    runtime.onEvent(remember);
+    runtime.onError(rememberError);
+    runtime.setMqtt("127.0.0.1", 1883);
+
+    std::string three(3 * (IAES_MAX_NAME_LEN - 1), 'n');
+    TEST_ASSERT_TRUE(marks <= three.size());
+    for (size_t i = 0; i < marks; i++) three[i] = '"';
+    static DeviceProfile device;
+    device = DeviceProfile();
+    strcpy(device.name, "Simulated drive");
+    device.setIdentity(std::string(IAES_MAX_ASSET_LEN - 1, 'a').c_str(),
+                       three.substr(0, IAES_MAX_NAME_LEN - 1).c_str(),
+                       three.substr(IAES_MAX_NAME_LEN - 1, IAES_MAX_NAME_LEN - 1).c_str(),
+                       three.substr(2 * (IAES_MAX_NAME_LEN - 1)).c_str());
+    device.protocol = ModbusProtocol::TCP;
+    // A threshold and readings that take as many digits as a float prints, so
+    // that the text of the alarm is as long as it is allowed to be.
+    device.addRegister(0, ModbusDataType::UINT16,
+                       std::string(IAES_MAX_NAME_LEN - 1, 'm').c_str(),
+                       std::string(IAES_MAX_UNIT_LEN - 1, 'u').c_str(),
+                       1.0f, 0.0f, 1e30f, IaesSeverity::CRITICAL);
+    TEST_ASSERT_TRUE(runtime.addDevice(device));
+    TEST_ASSERT_TRUE(runtime.begin());
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, 2e30f));     // entry
+    TEST_ASSERT_EQUAL(1, runtime.evaluateReading(0, 0, -2e30f));    // recovery
+}
+
+void test_the_largest_alarm_events_with_plain_names_fit_the_message_and_a_few_quotes_more_do_not(void) {
+    static OptaRuntime plain;
+    aRuntimeWithTheLongestNames(plain, 0);
+    TEST_ASSERT_EQUAL(2, plain.publishIaes());
+    TEST_ASSERT_EQUAL(0, plain.stats().mqtt_errors);
+    TEST_ASSERT_EQUAL(0, error_count);
+    const size_t entry = HostMqttLoopback::payloads[0].size();
+    const size_t recovery = HostMqttLoopback::payloads[1].size();
+    TEST_ASSERT_EQUAL_STRING("info", sent(1).severity);
+    TEST_ASSERT_EQUAL(159, strlen(seen[1].action));                 // the text is full
+    char sizes[80];
+    snprintf(sizes, sizeof(sizes), "entry %u bytes, recovery %u bytes, of 767",
+             (unsigned)entry, (unsigned)recovery);
+    TEST_MESSAGE(sizes);
+    TEST_ASSERT_TRUE(entry <= 767);
+    TEST_ASSERT_TRUE(recovery <= 767);
+    TEST_ASSERT_TRUE(recovery >= entry);
+
+    // One byte too many, made of quotes in the names: the client refuses the
+    // recovery on every publish, it is counted, and it keeps its place.
+    static OptaRuntime marked;
+    aRuntimeWithTheLongestNames(marked, 767 - recovery + 1);
+    marked.publishIaes();
+    marked.publishIaes();
+    TEST_ASSERT_TRUE(marked.pendingCount() >= 1);
+    TEST_ASSERT_TRUE(marked.stats().mqtt_errors >= 2);
+    for (size_t i = 0; i < sentCount(); i++) {
+        TEST_ASSERT_TRUE(strcmp(sent(i).severity, "info") != 0);
+    }
+    TEST_ASSERT_EQUAL(2, seen_count);                               // onEvent heard both all the same
+}
+
 void setUp(void) {}
 void tearDown(void) {}
 
@@ -1867,5 +1938,6 @@ int main(int, char**) {
     RUN_TEST(test_a_reading_that_waited_stays_until_there_is_room_for_all_it_yields);
     RUN_TEST(test_a_reading_that_waited_and_yields_nothing_stops_waiting);
     RUN_TEST(test_one_publish_takes_up_every_reading_that_waited_before_onerror_hears_of_it);
+    RUN_TEST(test_the_largest_alarm_events_with_plain_names_fit_the_message_and_a_few_quotes_more_do_not);
     return UNITY_END();
 }
