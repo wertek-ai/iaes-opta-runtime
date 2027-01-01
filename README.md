@@ -208,16 +208,24 @@ was judged against, even if the configuration changed before it was published.
 ### What happens to an event that could not be sent
 
 It waits. Up to `IAES_MAX_PENDING` (64) events are held in RAM, in the order
-they were detected, and each one leaves the queue when the broker took it. One
+they were detected (with one exception, below: what readings that were kept
+waiting yield), and each one leaves the queue when the broker took it. One
 that was not sent is tried again on the next publish, as the same event: its
 `event_id`, its `timestamp`, its asset and its `source` were fixed when it was
 detected. The timestamp says when the reading was taken, not when the broker
 came back, and changing the configuration while an event waits does not change
 whose event it is. (An event detected with no clock takes the time of the first
 publish that has one, and keeps it.) `onEvent` hears each event once. With no
-broker configured, `onEvent` is the delivery and the event leaves the queue
-there. With neither a broker nor `onEvent`, there is nowhere to deliver: events
-wait, and `onError` says `NO_DESTINATION` once.
+broker configured, `onEvent` is the delivery: an event it has heard leaves the
+queue, and one it has not heard waits until there is an `onEvent` to hear it.
+While events wait with neither a broker nor `onEvent`, `onError` says
+`NO_DESTINATION` once.
+
+If the broker is taken out of the configuration between two calls
+(`setMqtt("", ...)`), events that were waiting for it are treated the same way
+on the next publish: those `onEvent` already heard leave without being heard
+again, and the others are heard first. This is the one change of broker that
+takes effect without `begin()`; see [Limits](#limits).
 
 `onEvent` may call `evaluateReading()`. A `publishIaes()` from inside `onEvent`
 does nothing. One `publishIaes()` deals with what was waiting when it began:
@@ -240,9 +248,18 @@ recovery -- is never discarded. If the queue holds nothing but alarm events, a
 new measurement is itself discarded and counted, and a reading that would open
 or close an alarm is **kept**, with the time it was read
 (`stats().readings_deferred`, `QUEUE_FULL_OF_ALARMS`). It is judged, before any
-later reading of that register, as soon as there is room: an alarm that began
-while the queue was full is told from when it began, even if it was over by
-the time there was room.
+later reading of that register, when there is room for all it yields: by the
+next reading of that register or at the end of a `publishIaes()`, whichever
+comes first -- so a register that is not read again still has its alarm told.
+An alarm that began while the queue was full is told from when it began, even
+if it was over by the time there was room. What `publishIaes()` takes up as it
+ends goes out on the next publish.
+
+When readings of several registers were kept, `publishIaes()` takes them up in
+the order of the tables, not in the order they were read. **Across registers,
+the order of what kept readings yield is not the order of detection**; each
+event carries the time its reading was taken. Within one register the order
+holds.
 
 One reading is kept per register. **While it waits, later readings of that
 register are not judged** -- `readings_deferred` counts them too. If the value
@@ -257,7 +274,36 @@ while it waited, that is the one it is judged against.
 This is **not** store-and-forward. The queue is in RAM: `begin()` empties it,
 and nothing in it survives a restart or a power cut. An outage longer than the
 queue can hold loses measurements, oldest first, and says how many. Delivery is
-MQTT QoS 0: "the broker took it" means the client wrote it to the connection.
+MQTT QoS 0: "the broker took it" means the client wrote it to the connection,
+not that anybody received it.
+
+### Limits
+
+What the queue does is described above for a configuration that stays as
+`begin()` found it. The runtime does not check any of the following; they are
+conditions of use.
+
+- **Broker, topic prefix, and the number and order of devices and registers
+  are the ones `begin()` saw.** To change them, call `begin()` again -- which
+  empties the queue, alarm events included, and forgets open alarms and
+  readings kept waiting. The exception is taking the broker away, described
+  above. Threshold values can be edited in place (`getDevice()`) at any time.
+- **Set or clear `onEvent` and `onError` between calls to the runtime**, not
+  from inside a callback.
+- **Names are expected to be printable and to hold no `"` or `\`** -- the
+  source, the asset fields, the measurement type, the unit. Each such character
+  takes two bytes in the message. The message buffer is 768 bytes; an alarm
+  event with every name at its full length is close to that, and one that does
+  not fit is refused by the client on every publish (`stats().mqtt_errors`) and
+  keeps its place in the queue.
+- **The same event can arrive twice.** A send that failed after bytes left is
+  tried again; both copies carry the same `event_id`.
+- **After a send fails, the publish goes on to the events behind it.** So an
+  event can reach the broker before one detected earlier -- a recovery before
+  its entry. Each carries its own timestamp, and a recovery names its entry in
+  `correlation_id`.
+- `tools/check_callbacks.py`, which CI runs, reads source text line by line. It
+  is a second net, not a proof: it does not understand string literals.
 
 The clock is `setEpoch()` plus `millis()`, which goes back to zero every 49.7
 days. The runtime carries it across that as long as it is polling; a sketch

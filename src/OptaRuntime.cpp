@@ -352,14 +352,13 @@ uint16_t OptaRuntime::evaluateReading(uint8_t d, uint8_t r, float value) {
     // alarm that came while the queue had no room is told from when it began,
     // even if this reading says it is over.
     if (held.waiting) {
-        const int8_t n = judge(d, r, held.value, held.at);
+        const int8_t n = takeUpHeld(d, r);
         if (n < 0) {
             // Still no room. This reading is not judged, and is not kept
             // either: the one kept is the first.
             _stats.readings_deferred++;
             return 0;
         }
-        held.waiting = false;
         queued += (uint16_t)n;
     }
 
@@ -376,6 +375,29 @@ uint16_t OptaRuntime::evaluateReading(uint8_t d, uint8_t r, float value) {
         return queued;
     }
     return queued + (uint16_t)n;
+}
+
+int8_t OptaRuntime::takeUpHeld(uint8_t d, uint8_t r) {
+    HeldReading& held = _held[d][r];
+    const int8_t n = judge(d, r, held.value, held.at);
+    if (n >= 0) held.waiting = false;
+    return n;
+}
+
+// A reading kept for want of room was only taken up by the next reading of
+// its own register. A register that was not read again -- a device disabled,
+// a sketch that gives readings by hand -- left its alarm unannounced with the
+// queue empty. So every publish ends by looking at all of them.
+//
+// Nothing here calls out of the runtime: judge() only notes what it has to
+// say. So no reading arrives, and no begin() runs, between one register and
+// the next.
+void OptaRuntime::takeUpHeldReadings() {
+    for (uint8_t d = 0; d < _config.deviceCount(); d++) {
+        for (uint8_t r = 0; r < _config.devices[d].registerCount(); r++) {
+            if (_held[d][r].waiting) takeUpHeld(d, r);
+        }
+    }
 }
 
 int8_t OptaRuntime::judge(uint8_t d, uint8_t r, float value, uint32_t at) {
@@ -445,7 +467,8 @@ int8_t OptaRuntime::judge(uint8_t d, uint8_t r, float value, uint32_t at) {
         strncpy(pe.source, _config.source, sizeof(pe.source) - 1);
         pe.source[sizeof(pe.source) - 1] = '\0';
         pe.detected_at = at;
-        pe.told = false;
+        pe.tried = false;
+        pe.heard = false;
         pe.refused = false;
         pe.refusal_said = false;
         pe.refusal = IaesResult::OK;
@@ -544,6 +567,14 @@ uint16_t OptaRuntime::publishIaes() {
     // Neither: there is nobody to deliver to. Events wait -- handing them to
     // nobody and calling that delivered is how an alarm disappears.
     if (!has_broker && !_event_cb) {
+        // Except those onEvent already heard, while there was one: with no
+        // broker that was their delivery. Left here they would hold a place
+        // for as long as nobody listens.
+        uint16_t k = 0;
+        while (k < _pending_count) {
+            if (_pending[k].heard) removePending(k); else k++;
+        }
+        takeUpHeldReadings();
         if (_pending_count > 0 && !_no_destination_reported) {
             _no_destination_reported = say("publish",
                 "NO_DESTINATION: no broker is configured and no onEvent is set; events are waiting");
@@ -570,9 +601,12 @@ uint16_t OptaRuntime::publishIaes() {
         PendingEvent* pep = &_pending[i];
         if (pep->fresh) break;
 
-        // Already handed to onEvent, and nowhere to send it: nothing to do
-        // with it on this pass.
-        if (pep->told && !link) { i++; continue; }
+        // Already tried, and the broker is still away: nothing to do with it
+        // on this pass. Only while there is a broker to wait for -- until
+        // 2027-01-01 this did not ask, and an event tried while the broker was
+        // away stayed for ever once the broker was taken out of the
+        // configuration.
+        if (pep->tried && has_broker && !link) { i++; continue; }
 
         // Detected with no clock: the first time there is one is its time,
         // from here on. Otherwise each pass would stamp it anew, and onEvent
@@ -669,10 +703,15 @@ uint16_t OptaRuntime::publishIaes() {
             continue;
         }
 
-        // Once per event, however many passes it takes to send it.
-        if (!pep->told) {
-            pep->told = true;
+        pep->tried = true;
+
+        // Once per event, however many passes it takes to send it -- and
+        // marked only when there is somebody to hear it. Until 2027-01-01 an
+        // event built with no onEvent set was marked as handed over all the
+        // same.
+        if (!pep->heard) {
             if (_event_cb) {
+                pep->heard = true;
                 const char* event_type = doc["event_type"] | "unknown";
                 // onEvent may give the runtime another reading, and a full
                 // queue then moves: so the event is found again afterwards by
@@ -720,6 +759,9 @@ uint16_t OptaRuntime::publishIaes() {
 
     // Room again: the next time measurements are discarded, say so again.
     if (_pending_count < IAES_MAX_PENDING) _dropping_reported = false;
+
+    // The pass is over, and it may have left room.
+    takeUpHeldReadings();
 
     return published;
 }

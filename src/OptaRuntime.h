@@ -67,7 +67,9 @@ struct PendingEvent {
     // clock then; it takes the time of the first pass that has one, and keeps
     // it.
     uint32_t     detected_at;
-    bool         told;      // already handed to onEvent: that happens once
+    bool         tried;     // a pass has built it and tried to deliver it: what that finds is counted once
+    bool         heard;     // onEvent was called with it: that happens once. Not the same as
+                            // `tried` -- there may have been no onEvent to call
     bool         refused;   // the builder refused it...
     bool         refusal_said;  // ...and onError has been told
     bool         fresh;     // queued while a publish was at work: it waits for the next
@@ -88,7 +90,9 @@ struct PendingEvent {
 // A reading that would have opened or closed an alarm when the queue had no
 // room for the event. It is kept, with the time it was read, and judged before
 // any later reading of the same register. One per register: while it waits,
-// later readings of that register are not judged (see evaluateReading).
+// later readings of that register are not judged (see evaluateReading). It is
+// taken up by the next reading of its register or at the end of a
+// publishIaes(), whichever comes first and finds room.
 //
 // What is kept is the reading, not the verdict: when it is taken up it is
 // judged with the thresholds, the hysteresis and the alarm state there are
@@ -199,12 +203,18 @@ public:
      * Builds what is waiting and sends it, oldest first. An event leaves the
      * queue when the broker took it; one that was not sent stays, and is tried
      * again on the next call with the same event_id and the time it was
-     * detected. onEvent hears each event once, the first time it is built.
-     * With no broker configured, onEvent is the delivery and the event leaves
-     * the queue there. With neither a broker nor onEvent there is nowhere to
-     * deliver: events wait, and onError says NO_DESTINATION once. Returns how
-     * many the broker took. Called from inside onEvent it does nothing and
-     * returns 0.
+     * detected. onEvent hears each event once.
+     * With no broker configured, onEvent is the delivery: an event it has
+     * heard leaves the queue, on this call or -- if the broker was taken away
+     * after it was heard -- on the next, without being heard again. One it has
+     * not heard waits until there is an onEvent to hear it; while events wait
+     * with neither a broker nor onEvent, onError says NO_DESTINATION once.
+     * Returns how many the broker took. Called from inside onEvent it does
+     * nothing and returns 0.
+     *
+     * Before it returns, every reading that was kept waiting for room (see
+     * evaluateReading) is judged if there is room for what it yields, in the
+     * order of the tables. What that queues goes out on the next call.
      *
      * One call deals with what was waiting when it began, and ends. What is
      * queued while it is at work -- by an onEvent that gives a reading --
@@ -285,6 +295,12 @@ private:
     // number of events queued, or -1 when it yields an alarm event and the
     // queue has no room for it: nothing was judged, and no state changed.
     int8_t judge(uint8_t device_index, uint8_t register_index, float value, uint32_t at);
+    // Judges the reading kept for this register. Returns what judge() returns;
+    // at -1 the reading is still kept.
+    int8_t takeUpHeld(uint8_t device_index, uint8_t register_index);
+    // Every register with a reading kept, in the order of the tables, once
+    // each. Calls nothing outside the runtime.
+    void takeUpHeldReadings();
     bool canGiveWay(uint16_t index) const;
     void removePending(uint16_t index);
     void dropped(const char* device_name);
