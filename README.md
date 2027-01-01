@@ -205,10 +205,115 @@ opens first then stays open until the value comes back past its own threshold
 by the hysteresis. The text of an alarm event names the threshold the reading
 was judged against, even if the configuration changed before it was published.
 
-A reading is only judged when the pending list has room for what it might
-yield. Otherwise it is left unjudged (`stats().readings_deferred`, and
-`onError` once), so that an alarm is never opened without its entry being
-queued.
+### What happens to an event that could not be sent
+
+It waits. Up to `IAES_MAX_PENDING` (64) events are held in RAM, in the order
+they were detected (with one exception, below: what readings that were kept
+waiting yield), and each one leaves the queue when the broker took it. One
+that was not sent is tried again on the next publish, as the same event: its
+`event_id`, its `timestamp`, its asset and its `source` were fixed when it was
+detected. The timestamp says when the reading was taken, not when the broker
+came back, and changing the configuration while an event waits does not change
+whose event it is. (An event detected with no clock takes the time of the first
+publish that has one, and keeps it.) `onEvent` hears each event once. With no
+broker configured, `onEvent` is the delivery: an event it has heard leaves the
+queue, and one it has not heard waits until there is an `onEvent` to hear it.
+While events wait with neither a broker nor `onEvent`, `onError` says
+`NO_DESTINATION` once.
+
+If the broker is taken out of the configuration between two calls
+(`setMqtt("", ...)`), events that were waiting for it are treated the same way
+on the next publish: those `onEvent` already heard leave without being heard
+again, and the others are heard first. This is the one change of broker that
+takes effect without `begin()`; see [Limits](#limits).
+
+`onEvent` may call `evaluateReading()`. A `publishIaes()` from inside `onEvent`
+does nothing. One `publishIaes()` deals with what was waiting when it began:
+**what `onEvent` causes to be queued meanwhile goes out in the next one.**
+
+`onError` is never called in the middle of anything. What there is to say is
+noted and said on the way out of the call that caused it (`begin()`, `poll()`,
+`evaluateReading()`, `publishIaes()`...), when the queue is whole again -- so
+`onError` may call anything in the runtime, like any other caller. Something
+caused inside `onEvent` is said once the publish that called it is over. Eight
+notices are noted at a time; one that finds no room is counted
+(`stats().notices_deferred`) and not marked as said, so the next time the same
+thing happens says it. An `onError` that causes an error every time it is
+called is cut short, not followed for ever.
+
+When the queue is full, the oldest **measurement** in it is discarded to make
+room: `stats().events_dropped` counts them and `onError` says so
+(`QUEUE_FULL`) once per time it fills. An alarm event -- an entry or a
+recovery -- is never discarded. If the queue holds nothing but alarm events, a
+new measurement is itself discarded and counted, and a reading that would open
+or close an alarm is **kept**, with the time it was read
+(`stats().readings_deferred`, `QUEUE_FULL_OF_ALARMS`). It is judged, before any
+later reading of that register, when there is room for all it yields: by the
+next reading of that register or at the end of a `publishIaes()`, whichever
+comes first -- so a register that is not read again still has its alarm told.
+An alarm that began while the queue was full is told from when it began, even
+if it was over by the time there was room. What `publishIaes()` takes up as it
+ends goes out on the next publish.
+
+When readings of several registers were kept, `publishIaes()` takes them up in
+the order of the tables, not in the order they were read. **Across registers,
+the order of what kept readings yield is not the order of detection**; each
+event carries the time its reading was taken. Within one register the order
+holds.
+
+One reading is kept per register. **While it waits, later readings of that
+register are not judged** -- `readings_deferred` counts them too. If the value
+went back inside the threshold and out again in the meantime, that is told as
+one alarm, not two: the entry carries the time of the first excursion and the
+recovery the time of the reading that closed it.
+
+What is kept is the reading, not the verdict. **A reading that waited is judged
+with the thresholds there are when it is taken up**: if a threshold was changed
+while it waited, that is the one it is judged against.
+
+This is **not** store-and-forward. The queue is in RAM: `begin()` empties it,
+and nothing in it survives a restart or a power cut. An outage longer than the
+queue can hold loses measurements, oldest first, and says how many. Delivery is
+MQTT QoS 0: "the broker took it" means the client wrote it to the connection,
+not that anybody received it.
+
+### Limits
+
+What the queue does is described above for a configuration that stays as
+`begin()` found it. The runtime checks none of the following; they are
+conditions of use. Each says whether a test in `test/test_logic` holds it.
+
+- **Broker, topic prefix, and the number and order of devices and registers
+  are the ones `begin()` saw.** To change them, call `begin()` again -- which
+  empties the queue, alarm events included, and forgets open alarms and
+  readings kept waiting (tested). The exception is taking the broker away,
+  described above (tested). Threshold values can be edited in place
+  (`getDevice()`) at any time (tested). What happens if one of the others is
+  changed without `begin()` is not tested and not promised.
+- **Set or clear `onEvent` and `onError` between calls to the runtime.** Doing
+  it from inside a callback is not tested.
+- **Names are expected to be printable and to hold no `"` or `\`** -- the
+  source, the asset fields, the measurement type, the unit. Each such character
+  takes two bytes in the message, and the message buffer holds 767. Measured in
+  a test: a recovery with every name at its full length and its text full is
+  758 bytes, and with ten `"` in its names the client refuses it on every
+  publish (`stats().mqtt_errors`) and it keeps its place in the queue. Names
+  are not checked when they are configured.
+- **After a send fails, the publish goes on to the events behind it** (tested).
+  So an event can reach the broker before one detected earlier -- a recovery
+  before its entry. Each carries its own timestamp, and a recovery names its
+  entry in `correlation_id`.
+- **The same event can arrive twice**, with the same `event_id`: a send that
+  failed is tried again, and the client cannot tell whether bytes had already
+  left. Not tested: the test broker either takes a message or does not.
+- `tools/check_callbacks.py`, which CI runs, reads source text line by line. It
+  is a second net, not a proof: it does not understand string literals, and
+  nothing tests the checker itself.
+
+The clock is `setEpoch()` plus `millis()`, which goes back to zero every 49.7
+days. The runtime carries it across that as long as it is polling; a sketch
+that uses `IaesEvent` alone has to build an event, or call `IaesEvent::now()`,
+at least once in 49 days, or call `setEpoch()` again.
 
 What is **not** kept: alarm state lives in RAM. After a restart no alarm is
 remembered; a reading still past its threshold enters again, with a new
@@ -466,7 +571,7 @@ while the password went out in the clear.
 |---|---|---|
 | `IAES_MAX_DEVICES` | 8 | Max devices per Opta |
 | `IAES_MAX_REGISTERS` | 32 | Max registers per device |
-| `IAES_MAX_PENDING` | 64 | Max pending events per publish cycle |
+| `IAES_MAX_PENDING` | 64 | Events that can wait in RAM to be sent |
 
 ## License
 

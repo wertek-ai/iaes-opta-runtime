@@ -59,7 +59,7 @@ void OptaModbus::startCycle(DeviceProfile* devices, uint8_t device_count,
                              float readings[][IAES_MAX_REGISTERS],
                              uint16_t register_gap_ms, uint16_t device_gap_ms) {
     _devices = devices;
-    _device_count = device_count;
+    _device_count = device_count < IAES_MAX_DEVICES ? device_count : (uint8_t)IAES_MAX_DEVICES;
     _readings = readings;
     _register_gap_ms = register_gap_ms;
     _device_gap_ms = device_gap_ms;
@@ -96,7 +96,7 @@ ModbusState OptaModbus::step() {
             // Advance to next register
             _cur_register++;
 
-            if (_cur_register >= dev.register_count) {
+            if (_cur_register >= dev.registerCount()) {
                 // Device complete — connected = had at least one success THIS cycle
                 dev.connected = (_cycle_success > 0);
                 _cycle_success = 0;

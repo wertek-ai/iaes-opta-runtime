@@ -126,7 +126,7 @@ void OptaDetector::reset(RegisterMapping& reg) {
 }
 
 void OptaDetector::resetAll(DeviceProfile& device) {
-    for (uint8_t i = 0; i < device.register_count; i++) {
+    for (uint8_t i = 0; i < device.registerCount(); i++) {
         reset(device.registers[i]);
     }
 }

@@ -122,6 +122,15 @@ struct DeviceProfile {
     RegisterMapping registers[IAES_MAX_REGISTERS];
     uint8_t         register_count  = 0;
 
+    // How many registers there are to go through. register_count is a field
+    // anybody can write -- a configuration read from somewhere, a callback --
+    // and the tables hold IAES_MAX_REGISTERS: nothing that walks or indexes
+    // them takes the field at its word. Everything but addRegister() asks
+    // this (tools/check_callbacks.py keeps it so).
+    uint8_t registerCount() const {
+        return register_count < IAES_MAX_REGISTERS ? register_count : (uint8_t)IAES_MAX_REGISTERS;
+    }
+
     // Runtime state
     bool            enabled         = true;
     bool            connected       = false;
@@ -208,6 +217,16 @@ struct SiteConfig {
     TimingConfig    timing;
     DeviceProfile   devices[IAES_MAX_DEVICES];
     uint8_t         device_count    = 0;
+
+    // As DeviceProfile::registerCount(): the count, never more than there is
+    // room for.
+    uint8_t deviceCount() const {
+        return device_count < IAES_MAX_DEVICES ? device_count : (uint8_t)IAES_MAX_DEVICES;
+    }
 };
+
+// The indexes of devices and registers are bytes throughout.
+static_assert(IAES_MAX_DEVICES < 256, "a device index is a uint8_t");
+static_assert(IAES_MAX_REGISTERS < 256, "a register index is a uint8_t");
 
 #endif // OPTA_CONFIG_H

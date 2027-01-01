@@ -18,6 +18,24 @@
 #include <string>
 #include <vector>
 
+/**
+ * A broker that is not there, for tests that need one and must not need a
+ * network: what the runtime does when the broker is away, when it comes back,
+ * and when it takes one message and not the next. Off unless a test turns it
+ * on; the end-to-end test never does, and still talks to a real broker.
+ */
+struct HostMqttLoopback {
+    static inline bool enabled = false;
+    static inline bool link_up = true;          // false: the broker is unreachable
+    static inline int  refuse_after = -1;       // >= 0: take that many messages, then refuse
+    static inline std::vector<std::string> topics;
+    static inline std::vector<std::string> payloads;
+    static void reset() {
+        enabled = false; link_up = true; refuse_after = -1;
+        topics.clear(); payloads.clear();
+    }
+};
+
 class MqttClient {
 public:
     explicit MqttClient(EthernetClient& c) : _c(c) {}
@@ -26,6 +44,10 @@ public:
 
     /** The broker is addressed by name on a board; here, by dotted quad. */
     int connect(const char* host, uint16_t port) {
+        if (HostMqttLoopback::enabled) {
+            _connected = HostMqttLoopback::link_up;
+            return _connected ? 1 : 0;
+        }
         IPAddress ip;
         if (!parseDottedQuad(host, ip)) return 0;
         _c.setTimeoutMs(3000);
@@ -54,7 +76,10 @@ public:
     }
 
     void poll() {}
-    uint8_t connected() { return (_connected && _c.connected()) ? 1 : 0; }
+    uint8_t connected() {
+        if (HostMqttLoopback::enabled) return (_connected && HostMqttLoopback::link_up) ? 1 : 0;
+        return (_connected && _c.connected()) ? 1 : 0;
+    }
     void stop() { _c.stop(); _connected = false; }
 
     void beginMessage(const char* topic) { _topic = topic; _payload.clear(); }
@@ -62,6 +87,14 @@ public:
     void print(const std::string& s) { _payload += s; }
 
     int endMessage() {
+        if (HostMqttLoopback::enabled) {
+            if (!_connected || !HostMqttLoopback::link_up) return 0;
+            if (HostMqttLoopback::refuse_after == 0) return 0;
+            if (HostMqttLoopback::refuse_after > 0) HostMqttLoopback::refuse_after--;
+            HostMqttLoopback::topics.push_back(_topic);
+            HostMqttLoopback::payloads.push_back(_payload);
+            return 1;
+        }
         if (!_connected) return 0;
         std::vector<uint8_t> p;
         putString(p, _topic);                                 // QoS 0: no packet id
